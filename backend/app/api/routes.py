@@ -680,6 +680,29 @@ async def approve_probe_node(
     return {"approved": True, "exit_code": exec_res.exit_code, "result_node_id": res_node.id, "investigation_status": inv.status}
 
 
+@router.post("/nodes/{node_id}/reject")
+async def reject_probe_node(
+    node_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    node = await db.get(Node, node_id)
+    if not node or node.type != "probe":
+        raise HTTPException(status_code=404, detail="Probe node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+    if node.status != "waiting_for_human":
+        raise HTTPException(status_code=409, detail="Probe node is not awaiting approval")
+    node.status = "refuted"
+    if inv.status == "waiting":
+        inv.status = "paused"
+    await append_event(db, node.investigation_id, user.email, "probe_rejected", {"node_id": node.id})
+    await db.commit()
+    return {"rejected": True, "node_id": node.id, "investigation_status": inv.status}
+
+
 @router.post("/findings/{finding_id}/verdict")
 async def set_finding_verdict(
     finding_id: str,

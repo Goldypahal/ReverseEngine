@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+import json
+import logging
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,6 +11,27 @@ from app.db.session import init_db
 from app.engine.agent import resume_running_investigations
 
 
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps(
+            {
+                "level": record.levelname,
+                "logger": record.name,
+                "message": record.getMessage(),
+                "time": self.formatTime(record),
+            }
+        )
+
+
+def configure_structured_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    root = logging.getLogger("reversescope")
+    root.setLevel(logging.INFO)
+    if not root.handlers:
+        root.addHandler(handler)
+
+
 def validate_startup_security() -> None:
     if settings.app_env.lower() != "dev":
         if not settings.jwt_secret or settings.jwt_secret == DEFAULT_JWT_SECRET or len(settings.jwt_secret) < 16:
@@ -17,6 +40,7 @@ def validate_startup_security() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    configure_structured_logging()
     validate_startup_security()
     await init_db()
     if not os.environ.get("PYTEST_CURRENT_TEST"):

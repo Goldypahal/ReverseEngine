@@ -64,6 +64,22 @@ export const api = {
     req(`/nodes/${nodeId}/fork`, { method: "POST", body: JSON.stringify({ hint }) }),
   rewind: (nodeId: string) => req(`/nodes/${nodeId}/rewind`, { method: "POST" }),
   approveNode: (nodeId: string) => req(`/nodes/${nodeId}/approve`, { method: "POST" }),
+  rejectNode: (nodeId: string) => req(`/nodes/${nodeId}/reject`, { method: "POST" }),
+  deleteInvestigation: (invId: string) => req(`/investigations/${invId}`, { method: "DELETE" }),
+  downloadSpec: async (invId: string, format: "md" | "html" | "pdf") => {
+    const token = getAuthToken();
+    const res = await fetch(`${API_BASE}/investigations/${invId}/spec?format=${format}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `spec_${invId.slice(0, 8)}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   whyNode: (nodeId: string) => req<{ reasoning: string; parent_evidence: Array<{ id: string; title: string; type: string }> }>(`/nodes/${nodeId}/why`),
   answerCheckpoint: (cpId: string, answer: string, action: string) =>
     req(`/checkpoints/${cpId}/answer`, { method: "POST", body: JSON.stringify({ answer, action }) }),

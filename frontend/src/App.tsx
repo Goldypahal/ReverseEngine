@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Square,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
 import { api, API_BASE, getAuthToken, setAuthToken } from "./api";
@@ -56,6 +57,14 @@ export default function App() {
   const [newAutonomy, setNewAutonomy] = useState("guided");
   const [newPermission, setNewPermission] = useState("own_it");
   const [permissionAccepted, setPermissionAccepted] = useState(false);
+  const [newMaxCost, setNewMaxCost] = useState(5.0);
+  const [newMaxWall, setNewMaxWall] = useState(1800);
+  const [newMaxRuns, setNewMaxRuns] = useState(50);
+  const [newScopeHosts, setNewScopeHosts] = useState("");
+  const [newRateLimit, setNewRateLimit] = useState(2.0);
+  const [newTargetUrl, setNewTargetUrl] = useState("");
+  const [newContextNotes, setNewContextNotes] = useState("");
+  const [evidenceTab, setEvidenceTab] = useState<"text" | "json" | "hex">("text");
   const [uploadFiles, setUploadFiles] = useState<FileList | null>(null);
 
   const commentInputRef = useRef<HTMLInputElement>(null);
@@ -136,35 +145,57 @@ export default function App() {
         commentInputRef.current?.focus();
       } else if (e.key.toLowerCase() === "a" && waitingProbe) {
         api.approveNode(waitingProbe.id).then(refreshGraph);
+      } else if (e.key.toLowerCase() === "r") {
+        if (waitingProbe) {
+          api.rejectNode(waitingProbe.id).then(refreshGraph);
+        } else if (selectedNode && graph) {
+          const f = graph.findings.find((x) => x.node_id === selectedNode.id);
+          if (f) api.setFindingVerdict(f.id, "rejected").then(refreshGraph);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeId, graph, waitingProbe, refreshGraph]);
+  }, [activeId, graph, waitingProbe, selectedNode, refreshGraph]);
 
   const filteredNodes = useMemo(() => {
     if (!graph) return [];
     return graph.nodes.filter((n) => typeFilter === "all" || n.type === typeFilter);
   }, [graph, typeFilter]);
 
+  // Hierarchical tree layout computed from parent_ids
   const rfNodes: Node[] = useMemo(() => {
-    return filteredNodes.map((n, idx) => ({
-      id: n.id,
-      position: { x: (idx % 3) * 280 + 40, y: Math.floor(idx / 3) * 140 + 30 },
-      data: {
-        label: (
-          <div className={`node-card node-status-${n.status}`}>
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-              <span className="badge" style={{ borderColor: TYPE_COLORS[n.type], color: TYPE_COLORS[n.type] }}>
-                {n.type}
-              </span>
-              <span style={{ opacity: 0.7 }}>{Math.round(n.confidence * 100)}%</span>
+    const depthMap = new Map<string, number>();
+    const laneCount = new Map<number, number>();
+    for (const n of filteredNodes) {
+      let d = 0;
+      for (const pid of n.parent_ids || []) {
+        d = Math.max(d, (depthMap.get(pid) ?? 0) + 1);
+      }
+      depthMap.set(n.id, d);
+    }
+    return filteredNodes.map((n) => {
+      const depth = depthMap.get(n.id) ?? 0;
+      const lane = laneCount.get(depth) ?? 0;
+      laneCount.set(depth, lane + 1);
+      return {
+        id: n.id,
+        position: { x: lane * 270 + 40, y: depth * 150 + 30 },
+        data: {
+          label: (
+            <div className={`node-card node-status-${n.status}`}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                <span className="badge" style={{ borderColor: TYPE_COLORS[n.type], color: TYPE_COLORS[n.type] }}>
+                  {n.type}
+                </span>
+                <span style={{ opacity: 0.7 }}>{Math.round(n.confidence * 100)}%</span>
+              </div>
+              <div style={{ fontWeight: 600 }}>{n.title}</div>
             </div>
-            <div style={{ fontWeight: 600 }}>{n.title}</div>
-          </div>
-        ),
-      },
-    }));
+          ),
+        },
+      };
+    });
   }, [filteredNodes]);
 
   const rfEdges: Edge[] = useMemo(() => {
@@ -183,12 +214,21 @@ export default function App() {
 
   async function handleCreateInvestigation(e: React.FormEvent) {
     e.preventDefault();
+    const hosts = newScopeHosts
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const notes = [newTargetUrl ? `Target URL: ${newTargetUrl}` : "", newContextNotes].filter(Boolean).join("\n");
     const res = await api.createInvestigation({
       title: newTitle,
       goal: newGoal,
       autonomy_level: newAutonomy,
       permission_basis: newPermission,
       permission_accepted: permissionAccepted,
+      budgets: { max_cost_usd: newMaxCost, max_wall_seconds: newMaxWall, max_probe_runs: newMaxRuns },
+      scope_hosts: hosts,
+      rate_limit_rps: newRateLimit,
+      context_notes: notes,
     });
     if (uploadFiles) {
       for (let i = 0; i < uploadFiles.length; i++) {
@@ -275,12 +315,28 @@ export default function App() {
             <button className="btn" onClick={() => api.stop(activeId).then(refreshGraph)}>
               <Square size={14} /> Stop
             </button>
-            <a className="btn" href={`${API_BASE}/investigations/${activeId}/spec?format=md`} target="_blank" rel="noreferrer">
+            <button className="btn" onClick={() => api.downloadSpec(activeId, "md")}>
               <FileText size={14} /> Spec MD
-            </a>
-            <a className="btn" href={`${API_BASE}/investigations/${activeId}/spec?format=html`} target="_blank" rel="noreferrer">
+            </button>
+            <button className="btn" onClick={() => api.downloadSpec(activeId, "html")}>
               Spec HTML
-            </a>
+            </button>
+            <button className="btn" onClick={() => api.downloadSpec(activeId, "pdf")}>
+              Spec PDF
+            </button>
+            <button
+              className="btn"
+              onClick={async () => {
+                if (confirm("Delete this investigation and all its artifacts?")) {
+                  await api.deleteInvestigation(activeId);
+                  setActiveId("");
+                  setGraph(null);
+                  refreshList();
+                }
+              }}
+            >
+              <Trash2 size={14} /> Delete
+            </button>
             <button
               className="btn"
               onClick={async () => {
@@ -426,7 +482,33 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="code-block">{selectedNode.body || "(no body)"}</div>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button className={`btn ${evidenceTab === "text" ? "btn-primary" : ""}`} onClick={() => setEvidenceTab("text")}>Text</button>
+                <button className={`btn ${evidenceTab === "json" ? "btn-primary" : ""}`} onClick={() => setEvidenceTab("json")}>JSON</button>
+                <button className={`btn ${evidenceTab === "hex" ? "btn-primary" : ""}`} onClick={() => setEvidenceTab("hex")}>Hex</button>
+              </div>
+              {evidenceTab === "text" && <div className="code-block">{selectedNode.body || "(no body)"}</div>}
+              {evidenceTab === "json" && (
+                <div className="code-block">{JSON.stringify(selectedNode.metadata || {}, null, 2)}</div>
+              )}
+              {evidenceTab === "hex" && (
+                <div className="code-block">
+                  {Array.isArray((selectedNode.metadata?.output as Record<string, unknown>)?.lines)
+                    ? ((selectedNode.metadata?.output as Record<string, unknown>).lines as Array<{ offset: string; hex: string; ascii: string }>)
+                        .map((l) => `${l.offset}  ${l.hex.padEnd(48, " ")}  |${l.ascii}|`)
+                        .join("\n")
+                    : selectedNode.body || "(no hex lines)"}
+                </div>
+              )}
+              {graph && (
+                <div style={{ fontSize: "0.75rem", opacity: 0.8 }}>
+                  Confidence history:{" "}
+                  {graph.nodes
+                    .slice(0, graph.nodes.findIndex((n) => n.id === selectedNode.id) + 1)
+                    .map((n) => `${Math.round(n.confidence * 100)}%`)
+                    .join(" → ")}
+                </div>
+              )}
 
               {/* Steering Context Actions (UI-02) */}
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -534,6 +616,15 @@ export default function App() {
               <input type="checkbox" checked={permissionAccepted} onChange={(e) => setPermissionAccepted(e.target.checked)} required />
               I confirm I am authorised to reverse engineer this target.
             </label>
+            <input type="url" value={newTargetUrl} onChange={(e) => setNewTargetUrl(e.target.value)} placeholder="Target URL (optional)" />
+            <input value={newScopeHosts} onChange={(e) => setNewScopeHosts(e.target.value)} placeholder="Scope hosts (comma-separated, e.g. api.example.com)" />
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 6 }}>
+              <input type="number" step="0.5" value={newMaxCost} onChange={(e) => setNewMaxCost(Number(e.target.value))} title="Max LLM Cost ($)" />
+              <input type="number" value={newMaxWall} onChange={(e) => setNewMaxWall(Number(e.target.value))} title="Max Wall Seconds" />
+              <input type="number" value={newMaxRuns} onChange={(e) => setNewMaxRuns(Number(e.target.value))} title="Max Probe Runs" />
+              <input type="number" step="0.5" value={newRateLimit} onChange={(e) => setNewRateLimit(Number(e.target.value))} title="Rate Limit (req/s)" />
+            </div>
+            <textarea rows={2} value={newContextNotes} onChange={(e) => setNewContextNotes(e.target.value)} placeholder="Known facts / description (optional)" />
             <input type="file" multiple onChange={(e) => setUploadFiles(e.target.files)} />
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button type="button" className="btn" onClick={() => setShowCreate(false)}>Cancel</button>
