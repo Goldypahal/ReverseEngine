@@ -133,15 +133,19 @@ def execute_probe(
     params: dict[str, Any],
     artifact_paths: list[str],
     scope_hosts: list[str] | None = None,
+    rate_limit_rps: float | None = None,
 ) -> ProbeExecutionResult:
     """Run a probe safely, validating schemas and capturing full audit metadata (FR-26, NFR-06, SR-02)."""
     kit, probe = registry.get_probe(full_name)
     start = time.perf_counter()
-    cmd = f"sandbox-run {kit.manifest.name}:{probe.name} --params '{json.dumps(params)}'"
+    # Never allow model parameters to override investigation rate limit (SR-05)
+    safe_params = dict(params)
+    safe_params.pop("rate_limit_rps", None)
+    cmd = f"sandbox-run {kit.manifest.name}:{probe.name} --params '{json.dumps(safe_params)}'"
 
     # Validate input schema
     try:
-        jsonschema.validate(instance=params, schema=probe.input_schema)
+        jsonschema.validate(instance=safe_params, schema=probe.input_schema)
     except jsonschema.ValidationError as exc:
         dur = int((time.perf_counter() - start) * 1000)
         return ProbeExecutionResult(
@@ -154,9 +158,9 @@ def execute_probe(
             tool_version=kit.manifest.version,
         )
 
-    # Scope enforcement for network probes (SR-02)
+    # Scope enforcement and investigation rate limit for network probes (SR-02, SR-05)
     if probe.risk_level == "network":
-        scope_err = check_scope_hosts(params, scope_hosts or [])
+        scope_err = check_scope_hosts(safe_params, scope_hosts or [])
         if scope_err:
             dur = int((time.perf_counter() - start) * 1000)
             return ProbeExecutionResult(
@@ -168,10 +172,11 @@ def execute_probe(
                 command=cmd,
                 tool_version=kit.manifest.version,
             )
+        safe_params["rate_limit_rps"] = rate_limit_rps if rate_limit_rps is not None else settings.default_web_rate_limit_rps
 
     try:
         handler = kit.get_handler(probe.name)
-        output = handler(params=params, artifact_paths=artifact_paths)
+        output = handler(params=safe_params, artifact_paths=artifact_paths)
         jsonschema.validate(instance=output, schema=probe.output_schema)
         dur = max(1, int((time.perf_counter() - start) * 1000))
         return ProbeExecutionResult(

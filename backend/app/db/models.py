@@ -42,6 +42,7 @@ class Investigation(Base):
     permission_basis: Mapped[str] = mapped_column(String(64), default="own_it")  # own_it, written_authorisation, public_research
     permission_accepted: Mapped[bool] = mapped_column(Boolean, default=False)
     scope_hosts: Mapped[list] = mapped_column(JSON, default=list)
+    rate_limit_rps: Mapped[float] = mapped_column(Float, default=2.0)
     context_notes: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(32), default="draft")  # draft, running, paused, waiting, completed, stopped
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)

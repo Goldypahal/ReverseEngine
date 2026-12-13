@@ -6,7 +6,6 @@ class RegisterRequest(BaseModel):
     email: str
     name: str
     password: str
-    role: str = "Investigator"
 
 
 class LoginRequest(BaseModel):
@@ -23,8 +22,9 @@ class CreateInvestigationRequest(BaseModel):
         default_factory=lambda: {"max_cost_usd": 5.0, "max_wall_seconds": 1800, "max_probe_runs": 50}
     )
     permission_basis: str = "own_it"
-    permission_accepted: bool = True
+    permission_accepted: bool = False
     scope_hosts: list[str] = Field(default_factory=list)
+    rate_limit_rps: float = 2.0
     context_notes: str = ""
 
 

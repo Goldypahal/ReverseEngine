@@ -106,9 +106,20 @@ async def run_single_step(
     probe_runs = list(pr_res.scalars().all())
 
     budgets = inv.budgets or {}
-    if spent_cost >= float(budgets.get("max_cost_usd", 5.0)) or len(probe_runs) >= int(budgets.get("max_probe_runs", 50)):
+    created_utc = inv.created_at if inv.created_at.tzinfo else inv.created_at.replace(tzinfo=timezone.utc)
+    elapsed_seconds = (datetime.now(timezone.utc) - created_utc).total_seconds()
+    max_cost = float(budgets.get("max_cost_usd", 5.0))
+    max_runs = int(budgets.get("max_probe_runs", 50))
+    max_wall = float(budgets.get("max_wall_seconds", 1800))
+    if spent_cost >= max_cost or len(probe_runs) >= max_runs or elapsed_seconds >= max_wall:
         inv.status = "stopped"
-        await append_event(db, inv.id, "system", "budget_exhausted", {"spent_cost": spent_cost, "probe_runs": len(probe_runs)})
+        await append_event(
+            db,
+            inv.id,
+            "system",
+            "budget_exhausted",
+            {"spent_cost": spent_cost, "probe_runs": len(probe_runs), "elapsed_seconds": elapsed_seconds},
+        )
         await _emit(inv.id, "status_changed", {"status": "stopped", "reason": "budget_exhausted"})
         return False
 
@@ -236,7 +247,14 @@ async def run_single_step(
         return False
 
     # Execute probe
-    exec_res = execute_probe(registry, tc.name, tc.input, artifact_paths, scope_hosts=inv.scope_hosts)
+    exec_res = execute_probe(
+        registry,
+        tc.name,
+        tc.input,
+        artifact_paths,
+        scope_hosts=inv.scope_hosts,
+        rate_limit_rps=inv.rate_limit_rps,
+    )
     probe_node.status = "confirmed" if exec_res.exit_code == 0 else "refuted"
 
     # Check prompt injection in output (FR-15, AT-06)
@@ -318,6 +336,7 @@ async def run_single_step(
             evidence_against=[],
         )
         db.add(finding)
+        await db.flush()
         await append_event(db, inv.id, "agent", "finding_recorded", {"finding_id": finding.id, "confidence": conf})
         await _emit(inv.id, "node_created", {"id": f_node.id, "type": "finding", "title": f_node.title})
 

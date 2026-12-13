@@ -1,5 +1,7 @@
+import asyncio
 import hashlib
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Event
 
 GENESIS_HASH = "0" * 64
+_audit_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 def compute_event_hash(prev_hash: str, timestamp: datetime, actor: str, event_type: str, payload: dict) -> str:
@@ -31,32 +34,33 @@ async def append_event(
     event_type: str,
     payload: dict,
 ) -> Event:
-    """Append an event to the hash-chained audit log (FR-60)."""
-    stmt = (
-        select(Event)
-        .where(Event.investigation_id == investigation_id)
-        .order_by(Event.seq.desc())
-        .limit(1)
-    )
-    res = await db.execute(stmt)
-    last_event = res.scalar_one_or_none()
-    prev_hash = last_event.hash if last_event else GENESIS_HASH
+    """Append an event to the hash-chained audit log, serialized per investigation (FR-60)."""
+    async with _audit_locks[investigation_id]:
+        stmt = (
+            select(Event)
+            .where(Event.investigation_id == investigation_id)
+            .order_by(Event.seq.desc())
+            .limit(1)
+        )
+        res = await db.execute(stmt)
+        last_event = res.scalar_one_or_none()
+        prev_hash = last_event.hash if last_event else GENESIS_HASH
 
-    ts = datetime.now(timezone.utc)
-    event_hash = compute_event_hash(prev_hash, ts, actor, event_type, payload)
+        ts = datetime.now(timezone.utc)
+        event_hash = compute_event_hash(prev_hash, ts, actor, event_type, payload)
 
-    ev = Event(
-        investigation_id=investigation_id,
-        timestamp=ts,
-        actor=actor,
-        type=event_type,
-        payload=payload,
-        prev_hash=prev_hash,
-        hash=event_hash,
-    )
-    db.add(ev)
-    await db.flush()
-    return ev
+        ev = Event(
+            investigation_id=investigation_id,
+            timestamp=ts,
+            actor=actor,
+            type=event_type,
+            payload=payload,
+            prev_hash=prev_hash,
+            hash=event_hash,
+        )
+        db.add(ev)
+        await db.flush()
+        return ev
 
 
 async def verify_hash_chain(db: AsyncSession, investigation_id: str) -> dict:

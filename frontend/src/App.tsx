@@ -17,7 +17,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { api, API_BASE } from "./api";
+import { api, API_BASE, getAuthToken, setAuthToken } from "./api";
 import { GraphData, GraphNode, InvestigationSummary } from "./types";
 
 const TYPE_COLORS: Record<string, string> = {
@@ -31,6 +31,13 @@ const TYPE_COLORS: Record<string, string> = {
 };
 
 export default function App() {
+  const [token, setToken] = useState<string>(() => getAuthToken());
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authName, setAuthName] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+
   const [theme, setTheme] = useState<"light" | "dark">("dark");
   const [investigations, setInvestigations] = useState<InvestigationSummary[]>([]);
   const [activeId, setActiveId] = useState<string>("");
@@ -48,7 +55,7 @@ export default function App() {
   const [newGoal, setNewGoal] = useState("Document this file format so I can write a parser");
   const [newAutonomy, setNewAutonomy] = useState("guided");
   const [newPermission, setNewPermission] = useState("own_it");
-  const [permissionAccepted, setPermissionAccepted] = useState(true);
+  const [permissionAccepted, setPermissionAccepted] = useState(false);
   const [uploadFiles, setUploadFiles] = useState<FileList | null>(null);
 
   const commentInputRef = useRef<HTMLInputElement>(null);
@@ -58,27 +65,38 @@ export default function App() {
   }, [theme]);
 
   const refreshList = useCallback(async () => {
-    const res = await api.listInvestigations();
-    setInvestigations(res.investigations);
-    if (!activeId && res.investigations.length > 0) {
-      setActiveId(res.investigations[0].id);
+    if (!token) return;
+    try {
+      const res = await api.listInvestigations();
+      setInvestigations(res.investigations);
+      if (!activeId && res.investigations.length > 0) {
+        setActiveId(res.investigations[0].id);
+      }
+    } catch (err) {
+      if ((err as Error).message === "UNAUTHORIZED") setToken("");
     }
-  }, [activeId]);
+  }, [activeId, token]);
 
   const refreshGraph = useCallback(async () => {
-    if (!activeId) return;
-    const data = await api.getGraph(activeId);
-    setGraph(data);
-  }, [activeId]);
+    if (!activeId || !token) return;
+    try {
+      const data = await api.getGraph(activeId);
+      setGraph(data);
+    } catch (err) {
+      if ((err as Error).message === "UNAUTHORIZED") setToken("");
+    }
+  }, [activeId, token]);
 
   useEffect(() => {
     refreshList();
   }, [refreshList]);
 
   useEffect(() => {
-    if (!activeId) return;
+    if (!activeId || !token) return;
     refreshGraph();
-    const wsUrl = API_BASE.replace(/^http/, "ws") + `/investigations/${activeId}/stream`;
+    const wsUrl =
+      API_BASE.replace(/^http/, "ws") +
+      `/investigations/${activeId}/stream?token=${encodeURIComponent(token)}`;
     const ws = new WebSocket(wsUrl);
     ws.onmessage = () => {
       refreshGraph();
@@ -88,7 +106,7 @@ export default function App() {
       ws.close();
       clearInterval(timer);
     };
-  }, [activeId, refreshGraph]);
+  }, [activeId, token, refreshGraph]);
 
   const selectedNode: GraphNode | undefined = useMemo(
     () => graph?.nodes.find((n) => n.id === selectedNodeId),
@@ -184,6 +202,45 @@ export default function App() {
     await refreshGraph();
   }
 
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    try {
+      const res =
+        authMode === "login"
+          ? await api.login(authEmail, authPassword)
+          : await api.register(authEmail, authName, authPassword);
+      setAuthToken(res.token);
+      setToken(res.token);
+    } catch (err) {
+      setAuthError((err as Error).message);
+    }
+  }
+
+  if (!token) {
+    return (
+      <div className="app-shell" style={{ alignItems: "center", justifyContent: "center" }}>
+        <form className="modal" onSubmit={handleAuthSubmit}>
+          <h2 style={{ margin: 0 }}>ReverseScope Sign In</h2>
+          {authError && <div style={{ color: "#ef4444", fontSize: "0.85rem" }}>{authError}</div>}
+          <input type="email" value={authEmail} onChange={(e) => setAuthEmail(e.target.value)} placeholder="Email" required />
+          {authMode === "register" && (
+            <input value={authName} onChange={(e) => setAuthName(e.target.value)} placeholder="Full Name" required />
+          )}
+          <input type="password" value={authPassword} onChange={(e) => setAuthPassword(e.target.value)} placeholder="Password" required />
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <button type="button" className="btn" onClick={() => setAuthMode((m) => (m === "login" ? "register" : "login"))}>
+              {authMode === "login" ? "Need an account? Register" : "Have an account? Sign In"}
+            </button>
+            <button type="submit" className="btn btn-primary">
+              {authMode === "login" ? "Sign In" : "Register"}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -236,9 +293,22 @@ export default function App() {
           </div>
         )}
 
-        <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} aria-label="Toggle theme">
-          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-        </button>
+        <div className="topbar-group">
+          <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} aria-label="Toggle theme">
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              setAuthToken("");
+              setToken("");
+              setActiveId("");
+              setGraph(null);
+            }}
+          >
+            Sign Out
+          </button>
+        </div>
       </header>
 
       {(waitingCheckpoint || waitingProbe) && (

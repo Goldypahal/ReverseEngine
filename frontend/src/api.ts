@@ -2,14 +2,29 @@ import { GraphData, InvestigationSummary } from "./types";
 
 export const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
+export function getAuthToken(): string {
+  return localStorage.getItem("rs_token") || "";
+}
+
+export function setAuthToken(token: string): void {
+  if (token) localStorage.setItem("rs_token", token);
+  else localStorage.removeItem("rs_token");
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers || {}),
     },
   });
+  if (res.status === 401) {
+    setAuthToken("");
+    throw new Error("UNAUTHORIZED");
+  }
   if (!res.ok) {
     const text = await res.text();
     throw new Error(text || `HTTP ${res.status}`);
@@ -18,6 +33,16 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  login: (email: string, password: string) =>
+    req<{ token: string; email: string; role: string }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
+  register: (email: string, name: string, password: string) =>
+    req<{ token: string; email: string; role: string }>("/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ email, name, password }),
+    }),
   listInvestigations: () => req<{ investigations: InvestigationSummary[] }>("/investigations"),
   createInvestigation: (payload: Record<string, unknown>) =>
     req<{ id: string }>("/investigations", { method: "POST", body: JSON.stringify(payload) }),

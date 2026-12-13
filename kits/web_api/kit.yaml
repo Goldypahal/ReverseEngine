@@ -75,7 +75,6 @@ probes:
         method: {type: string, default: "GET"}
         headers: {type: object, default: {}}
         body: {type: string, default: ""}
-        rate_limit_rps: {type: number, default: 2.0}
     output_schema:
       type: object
       required: [url, method, status_code, headers]
@@ -98,7 +97,6 @@ probes:
         url: {type: string}
         param_name: {type: string}
         values: {type: array}
-        rate_limit_rps: {type: number, default: 2.0}
     output_schema:
       type: object
       required: [url, tested, results]

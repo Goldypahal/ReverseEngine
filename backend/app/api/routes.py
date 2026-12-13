@@ -1,10 +1,16 @@
-from typing import Any
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.auth import create_access_token, get_current_user, hash_password
+from app.api.auth import (
+    create_access_token,
+    decode_user_from_token,
+    get_current_user,
+    hash_password,
+    require_investigation_access,
+    verify_password,
+)
 from app.api.schemas import (
     CheckpointAnswerRequest,
     CommentRequest,
@@ -28,14 +34,14 @@ from app.db.models import (
     StuckEvent,
     User,
 )
-from app.db.session import get_db
+from app.db.session import async_session_factory, get_db
 from app.db.storage import delete_investigation_artifacts, store_artifact_bytes
 from app.engine.agent import run_single_step, runner
 from app.engine.safety import detect_prompt_injection
 from app.engine.spec_generator import generate_living_spec_markdown, render_minimal_pdf, render_spec_html
 from app.engine.ws_manager import ws_manager
 from app.llm.adapter import get_llm_adapter
-from app.probes.sdk import KitRegistry, execute_probe, run_kit_fixture_tests
+from app.probes.sdk import execute_probe, run_kit_fixture_tests
 
 router = APIRouter()
 
@@ -57,35 +63,51 @@ async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
     existing = await db.execute(select(User).where(User.email == req.email))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
-    user = User(email=req.email, name=req.name, role=req.role, password_hash=hash_password(req.password))
+    # Public registration always assigns Investigator role; never trust client-supplied role
+    user = User(email=req.email, name=req.name, role="Investigator", password_hash=hash_password(req.password))
     db.add(user)
     await db.commit()
     await db.refresh(user)
-    return {"id": user.id, "email": user.email, "name": user.name, "role": user.role, "token": create_access_token(user.id, user.role)}
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "token": create_access_token(user.id, user.role),
+    }
 
 
 @router.post("/auth/login")
 async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(User).where(User.email == req.email))
     user = res.scalar_one_or_none()
-    if not user or user.password_hash != hash_password(req.password):
+    if not user or not verify_password(req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    return {"id": user.id, "email": user.email, "name": user.name, "role": user.role, "token": create_access_token(user.id, user.role)}
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "token": create_access_token(user.id, user.role),
+    }
 
 
 @router.get("/kits")
-async def list_kits():
+async def list_kits(user: User = Depends(get_current_user)):
     return {"kits": runner.registry.list_kits()}
 
 
 @router.post("/kits/test")
-async def test_kits():
+async def test_kits(user: User = Depends(get_current_user)):
     return run_kit_fixture_tests()
 
 
 @router.get("/investigations")
 async def list_investigations(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    res = await db.execute(select(Investigation).order_by(Investigation.created_at.desc()))
+    stmt = select(Investigation).order_by(Investigation.created_at.desc())
+    if user.role not in ("Admin", "Reviewer"):
+        stmt = stmt.where(Investigation.owner_id == user.id)
+    res = await db.execute(stmt)
     invs = list(res.scalars().all())
     return {
         "investigations": [
@@ -109,6 +131,8 @@ async def create_investigation(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
+    if user.role == "Reviewer":
+        raise HTTPException(status_code=403, detail="Reviewers cannot create investigations")
     target_type = req.target_type or _auto_classify_target(None, req.goal)
     inv = Investigation(
         owner_id=user.id,
@@ -120,6 +144,7 @@ async def create_investigation(
         permission_basis=req.permission_basis,
         permission_accepted=req.permission_accepted,
         scope_hosts=req.scope_hosts,
+        rate_limit_rps=max(0.1, float(req.rate_limit_rps)),
         context_notes=req.context_notes,
         status="draft",
     )
@@ -148,7 +173,13 @@ async def create_investigation(
         inv.id,
         user.email,
         "investigation_created",
-        {"title": inv.title, "target_type": inv.target_type, "permission_basis": inv.permission_basis, "permission_accepted": inv.permission_accepted},
+        {
+            "investigation_id": inv.id,
+            "title": inv.title,
+            "target_type": inv.target_type,
+            "permission_basis": inv.permission_basis,
+            "permission_accepted": inv.permission_accepted,
+        },
     )
     await db.commit()
     return {
@@ -171,6 +202,7 @@ async def upload_artifact(
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
     data = await file.read()
     uri, sha256, size = store_artifact_bytes(investigation_id, file.filename or "upload.bin", data)
     art = Artifact(
@@ -183,21 +215,39 @@ async def upload_artifact(
         source="upload",
     )
     db.add(art)
+    await db.flush()
     if inv.status == "draft":
         inv.target_type = _auto_classify_target(file.filename, inv.goal)
-    await append_event(db, inv.id, user.email, "artifact_uploaded", {"filename": art.filename, "sha256": sha256, "size": size})
+    await append_event(
+        db,
+        inv.id,
+        user.email,
+        "artifact_uploaded",
+        {"artifact_id": art.id, "filename": art.filename, "sha256": sha256, "size": size},
+    )
     hits = detect_prompt_injection(data[:262144].decode("utf-8", errors="ignore"))
     if hits:
-        await append_event(db, inv.id, "system", "prompt_injection_detected", {"filename": art.filename, "patterns": hits})
+        await append_event(
+            db,
+            inv.id,
+            "system",
+            "prompt_injection_detected",
+            {"artifact_id": art.id, "filename": art.filename, "patterns": hits},
+        )
     await db.commit()
     return {"id": art.id, "filename": art.filename, "sha256": art.sha256, "size": art.size, "target_type": inv.target_type}
 
 
 @router.get("/investigations/{investigation_id}")
-async def get_investigation(investigation_id: str, db: AsyncSession = Depends(get_db)):
+async def get_investigation(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
     arts = list((await db.execute(select(Artifact).where(Artifact.investigation_id == investigation_id))).scalars().all())
     mcs = list((await db.execute(select(ModelCall).where(ModelCall.investigation_id == investigation_id))).scalars().all())
     return {
@@ -210,6 +260,7 @@ async def get_investigation(investigation_id: str, db: AsyncSession = Depends(ge
         "permission_basis": inv.permission_basis,
         "permission_accepted": inv.permission_accepted,
         "scope_hosts": inv.scope_hosts,
+        "rate_limit_rps": inv.rate_limit_rps,
         "status": inv.status,
         "spent_cost_usd": round(sum(m.cost_usd for m in mcs), 6),
         "artifacts": [{"id": a.id, "filename": a.filename, "sha256": a.sha256, "size": a.size} for a in arts],
@@ -217,10 +268,15 @@ async def get_investigation(investigation_id: str, db: AsyncSession = Depends(ge
 
 
 @router.delete("/investigations/{investigation_id}")
-async def delete_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def delete_investigation(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
     await db.delete(inv)
     await db.commit()
     delete_investigation_artifacts(investigation_id)
@@ -237,10 +293,11 @@ async def start_investigation(
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
     if not inv.permission_accepted:
         raise HTTPException(status_code=400, detail="SR-01: Permission declaration must be accepted before starting")
     inv.status = "running"
-    await append_event(db, inv.id, user.email, "investigation_started", {})
+    await append_event(db, inv.id, user.email, "investigation_started", {"investigation_id": inv.id})
     await db.commit()
 
     if sync_steps > 0:
@@ -258,44 +315,66 @@ async def start_investigation(
 
 
 @router.post("/investigations/{investigation_id}/pause")
-async def pause_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def pause_investigation(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
     inv.status = "paused"
-    await append_event(db, inv.id, user.email, "investigation_paused", {})
+    await append_event(db, inv.id, user.email, "investigation_paused", {"investigation_id": inv.id})
     await db.commit()
     return {"status": inv.status}
 
 
 @router.post("/investigations/{investigation_id}/resume")
-async def resume_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def resume_investigation(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+    if not inv.permission_accepted:
+        raise HTTPException(status_code=400, detail="SR-01: Permission declaration must be accepted before resuming")
     inv.status = "running"
-    await append_event(db, inv.id, user.email, "investigation_resumed", {})
+    await append_event(db, inv.id, user.email, "investigation_resumed", {"investigation_id": inv.id})
     await db.commit()
     await runner.start(investigation_id)
     return {"status": "running"}
 
 
 @router.post("/investigations/{investigation_id}/stop")
-async def stop_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def stop_investigation(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
     inv.status = "stopped"
-    await append_event(db, inv.id, user.email, "investigation_stopped", {})
+    await append_event(db, inv.id, user.email, "investigation_stopped", {"investigation_id": inv.id})
     await db.commit()
     return {"status": "stopped"}
 
 
 @router.get("/investigations/{investigation_id}/graph")
-async def get_graph(investigation_id: str, db: AsyncSession = Depends(get_db)):
+async def get_graph(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
     nodes = list((await db.execute(select(Node).where(Node.investigation_id == investigation_id).order_by(Node.created_at.asc()))).scalars().all())
     edges = list((await db.execute(select(Edge).where(Edge.investigation_id == investigation_id))).scalars().all())
     branches = list((await db.execute(select(Branch).where(Branch.investigation_id == investigation_id))).scalars().all())
@@ -350,10 +429,20 @@ async def get_graph(investigation_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/nodes/{node_id}/comments")
-async def add_comment(node_id: str, req: CommentRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def add_comment(
+    node_id: str,
+    req: CommentRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     target = await db.get(Node, node_id)
     if not target:
         raise HTTPException(status_code=404, detail="Node not found")
+    inv = await db.get(Investigation, target.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True, allow_reviewer_comment=True)
+
     c_node = Node(
         investigation_id=target.investigation_id,
         branch_id=target.branch_id,
@@ -368,31 +457,63 @@ async def add_comment(node_id: str, req: CommentRequest, db: AsyncSession = Depe
     db.add(c_node)
     await db.flush()
     db.add(Edge(investigation_id=target.investigation_id, from_node=c_node.id, to_node=target.id, relation="answers"))
-    await append_event(db, target.investigation_id, user.email, "comment_added", {"target_node_id": node_id, "comment_node_id": c_node.id, "body": req.body})
+    await append_event(
+        db,
+        target.investigation_id,
+        user.email,
+        "comment_added",
+        {"target_node_id": node_id, "comment_node_id": c_node.id, "body": req.body},
+    )
     await db.commit()
     return {"id": c_node.id, "type": "comment", "title": c_node.title, "body": c_node.body}
 
 
 @router.post("/nodes/{node_id}/prune")
-async def prune_branch(node_id: str, req: PruneRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def prune_branch(
+    node_id: str,
+    req: PruneRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
     branch = await db.get(Branch, node.branch_id)
     if branch:
         branch.active = False
         branch.pruned_reason = req.reason
     node.status = "pruned"
-    await append_event(db, node.investigation_id, user.email, "branch_pruned", {"node_id": node_id, "branch_id": node.branch_id, "reason": req.reason})
+    await append_event(
+        db,
+        node.investigation_id,
+        user.email,
+        "branch_pruned",
+        {"node_id": node_id, "branch_id": node.branch_id, "reason": req.reason},
+    )
     await db.commit()
     return {"pruned": True, "branch_id": node.branch_id, "reason": req.reason}
 
 
 @router.post("/nodes/{node_id}/fork")
-async def fork_branch(node_id: str, req: ForkRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def fork_branch(
+    node_id: str,
+    req: ForkRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
     new_branch = Branch(
         investigation_id=node.investigation_id,
         forked_from_node=node.id,
@@ -415,17 +536,32 @@ async def fork_branch(node_id: str, req: ForkRequest, db: AsyncSession = Depends
     db.add(fork_obs)
     await db.flush()
     db.add(Edge(investigation_id=node.investigation_id, from_node=node.id, to_node=fork_obs.id, relation="derived_from"))
-    await append_event(db, node.investigation_id, user.email, "branch_forked", {"from_node": node.id, "new_branch_id": new_branch.id, "hint": req.hint})
+    await append_event(
+        db,
+        node.investigation_id,
+        user.email,
+        "branch_forked",
+        {"from_node": node.id, "new_branch_id": new_branch.id, "hint": req.hint},
+    )
     await db.commit()
     return {"branch_id": new_branch.id, "forked_from_node": node.id, "hint": req.hint}
 
 
 @router.post("/nodes/{node_id}/rewind")
-async def rewind_to_node(node_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def rewind_to_node(
+    node_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     """Rewind to any node; later nodes are kept as an inactive branch, never deleted (FR-43)."""
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
     old_branch = await db.get(Branch, node.branch_id)
     if old_branch:
         old_branch.active = False
@@ -438,22 +574,47 @@ async def rewind_to_node(node_id: str, db: AsyncSession = Depends(get_db), user:
     )
     db.add(new_branch)
     await db.flush()
-    await append_event(db, node.investigation_id, user.email, "rewound", {"to_node": node.id, "new_branch_id": new_branch.id})
+    await append_event(
+        db,
+        node.investigation_id,
+        user.email,
+        "rewound",
+        {"to_node": node.id, "new_branch_id": new_branch.id},
+    )
     await db.commit()
     return {"rewound_to": node.id, "new_branch_id": new_branch.id}
 
 
 @router.post("/nodes/{node_id}/approve")
-async def approve_probe_node(node_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def approve_probe_node(
+    node_id: str,
+    resume: bool = Query(default=True),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     node = await db.get(Node, node_id)
     if not node or node.type != "probe":
         raise HTTPException(status_code=404, detail="Probe node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
+    if node.status != "waiting_for_human":
+        raise HTTPException(status_code=409, detail="Probe node is not awaiting approval")
+
     meta = node.metadata_json or {}
     tool_name = meta.get("tool_name")
     params = meta.get("params", {})
     arts = list((await db.execute(select(Artifact).where(Artifact.investigation_id == node.investigation_id))).scalars().all())
-    inv = await db.get(Investigation, node.investigation_id)
-    exec_res = execute_probe(runner.registry, tool_name, params, [a.storage_uri for a in arts], scope_hosts=inv.scope_hosts if inv else [])
+    exec_res = execute_probe(
+        runner.registry,
+        tool_name,
+        params,
+        [a.storage_uri for a in arts],
+        scope_hosts=inv.scope_hosts,
+        rate_limit_rps=inv.rate_limit_rps,
+    )
     node.status = "confirmed" if exec_res.exit_code == 0 else "refuted"
     pr = ProbeRun(
         investigation_id=node.investigation_id,
@@ -481,18 +642,37 @@ async def approve_probe_node(node_id: str, db: AsyncSession = Depends(get_db), u
         metadata_json={"output": exec_res.output},
     )
     db.add(res_node)
-    if inv and inv.status == "waiting":
+    await db.flush()
+    if inv.status == "waiting":
         inv.status = "running"
-    await append_event(db, node.investigation_id, user.email, "probe_approved", {"node_id": node.id, "approved_by": user.email, "exit_code": exec_res.exit_code})
+    await append_event(
+        db,
+        node.investigation_id,
+        user.email,
+        "probe_approved",
+        {"node_id": node.id, "probe_run_id": pr.id, "result_node_id": res_node.id, "approved_by": user.email, "exit_code": exec_res.exit_code},
+    )
     await db.commit()
-    return {"approved": True, "exit_code": exec_res.exit_code, "result_node_id": res_node.id}
+    if resume and inv.status == "running":
+        await runner.start(node.investigation_id)
+    return {"approved": True, "exit_code": exec_res.exit_code, "result_node_id": res_node.id, "investigation_status": inv.status}
 
 
 @router.post("/findings/{finding_id}/verdict")
-async def set_finding_verdict(finding_id: str, req: VerdictRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def set_finding_verdict(
+    finding_id: str,
+    req: VerdictRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     f = await db.get(Finding, finding_id)
     if not f:
         raise HTTPException(status_code=404, detail="Finding not found")
+    inv = await db.get(Investigation, f.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
     f.human_verdict = req.verdict
     node = await db.get(Node, f.node_id)
     if node:
@@ -503,11 +683,20 @@ async def set_finding_verdict(finding_id: str, req: VerdictRequest, db: AsyncSes
 
 
 @router.get("/nodes/{node_id}/why")
-async def why_node(node_id: str, db: AsyncSession = Depends(get_db)):
+async def why_node(
+    node_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     """Answer 'why did you do this?' for any node (FR-62)."""
     node = await db.get(Node, node_id)
     if not node:
         raise HTTPException(status_code=404, detail="Node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
+
     parents = []
     for pid in node.parent_ids or []:
         p = await db.get(Node, pid)
@@ -524,12 +713,22 @@ async def why_node(node_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/checkpoints/{checkpoint_id}/answer")
-async def answer_checkpoint(checkpoint_id: str, req: CheckpointAnswerRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def answer_checkpoint(
+    checkpoint_id: str,
+    req: CheckpointAnswerRequest,
+    resume: bool = Query(default=True),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     """Answer a stuck event checkpoint (FR-54)."""
     cp_node = await db.get(Node, checkpoint_id)
     if not cp_node:
         raise HTTPException(status_code=404, detail="Checkpoint node not found")
-    cp_node.status = "confirmed"
+    inv = await db.get(Investigation, cp_node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=True)
+
     ans_node = Node(
         investigation_id=cp_node.investigation_id,
         branch_id=cp_node.branch_id,
@@ -550,20 +749,54 @@ async def answer_checkpoint(checkpoint_id: str, req: CheckpointAnswerRequest, db
     if se:
         se.resolved_by_node = ans_node.id
 
-    inv = await db.get(Investigation, cp_node.investigation_id)
-    if inv:
-        inv.status = "stopped" if req.action == "stop" else "running"
+    if req.action == "prune":
+        cp_node.status = "pruned"
+        branch = await db.get(Branch, cp_node.branch_id)
+        if branch:
+            branch.active = False
+            branch.pruned_reason = req.answer or "Pruned at checkpoint"
+        inv.status = "paused"
+        await append_event(
+            db,
+            cp_node.investigation_id,
+            user.email,
+            "branch_pruned",
+            {"node_id": cp_node.id, "branch_id": cp_node.branch_id, "reason": req.answer},
+        )
+    elif req.action == "stop":
+        cp_node.status = "confirmed"
+        inv.status = "stopped"
+    else:
+        cp_node.status = "confirmed"
+        inv.status = "running"
 
-    await append_event(db, cp_node.investigation_id, user.email, "checkpoint_answered", {"checkpoint_id": checkpoint_id, "answer_node_id": ans_node.id, "action": req.action})
+    await append_event(
+        db,
+        cp_node.investigation_id,
+        user.email,
+        "checkpoint_answered",
+        {"checkpoint_id": checkpoint_id, "answer_node_id": ans_node.id, "action": req.action},
+    )
     await db.commit()
-    return {"resolved": True, "answer_node_id": ans_node.id, "investigation_status": inv.status if inv else "unknown"}
+
+    if resume and inv.status == "running":
+        await runner.start(cp_node.investigation_id)
+
+    return {"resolved": True, "answer_node_id": ans_node.id, "investigation_status": inv.status}
 
 
 @router.get("/investigations/{investigation_id}/spec")
-async def export_spec(investigation_id: str, format: str = Query(default="md", pattern="^(md|html|pdf)$"), db: AsyncSession = Depends(get_db)):
+async def export_spec(
+    investigation_id: str,
+    format: str = Query(default="md", pattern="^(md|html|pdf)$"),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     inv = await db.get(Investigation, investigation_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
+
     findings = list((await db.execute(select(Finding).where(Finding.investigation_id == investigation_id))).scalars().all())
     prs = list((await db.execute(select(ProbeRun).where(ProbeRun.investigation_id == investigation_id))).scalars().all())
     res_nodes = list((await db.execute(select(Node).where(Node.investigation_id == investigation_id, Node.type == "result"))).scalars().all())
@@ -590,18 +823,51 @@ async def export_spec(investigation_id: str, format: str = Query(default="md", p
 
 
 @router.get("/investigations/{investigation_id}/events")
-async def get_events_jsonl(investigation_id: str, db: AsyncSession = Depends(get_db)):
+async def get_events_jsonl(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
     text = await export_events_jsonl(db, investigation_id)
     return PlainTextResponse(content=text, media_type="application/x-ndjson")
 
 
 @router.get("/investigations/{investigation_id}/events/verify")
-async def verify_events(investigation_id: str, db: AsyncSession = Depends(get_db)):
+async def verify_events(
+    investigation_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
     return await verify_hash_chain(db, investigation_id)
 
 
 @router.websocket("/investigations/{investigation_id}/stream")
-async def stream_investigation(websocket: WebSocket, investigation_id: str):
+async def stream_investigation(websocket: WebSocket, investigation_id: str, token: str | None = Query(default=None)):
+    auth_header = websocket.headers.get("authorization", "")
+    raw_token = token or (auth_header.split(" ", 1)[1] if auth_header.lower().startswith("bearer ") else None)
+    if not raw_token:
+        await websocket.close(code=4401)
+        return
+    async with async_session_factory() as db:
+        try:
+            user = await decode_user_from_token(raw_token, db)
+            inv = await db.get(Investigation, investigation_id)
+            if not inv:
+                await websocket.close(code=4404)
+                return
+            require_investigation_access(inv, user, write=False)
+        except HTTPException:
+            await websocket.close(code=4403)
+            return
+
     await ws_manager.connect(investigation_id, websocket)
     try:
         while True:
