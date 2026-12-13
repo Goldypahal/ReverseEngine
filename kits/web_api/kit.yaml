@@ -1,0 +1,108 @@
+name: web_api
+version: "1.0.0"
+description: "Web API reverse engineering kit: HAR/mitmproxy import, endpoint inventory, request replay, parameter fuzzing, and OpenAPI schema inference."
+target_types:
+  - web_api
+probes:
+  - name: har_import
+    description: "Parse a HAR JSON capture into normalized HTTP request/response entries."
+    risk_level: safe
+    timeout_seconds: 20
+    entrypoint: har_import
+    input_schema:
+      type: object
+      properties:
+        artifact_index:
+          type: integer
+          minimum: 0
+          default: 0
+    output_schema:
+      type: object
+      required: [entry_count, hosts, endpoints]
+      properties:
+        entry_count: {type: integer}
+        hosts: {type: array}
+        endpoints: {type: array}
+
+  - name: endpoint_inventory
+    description: "Summarize unique endpoints, HTTP methods, auth headers, and status codes from HAR traffic."
+    risk_level: safe
+    timeout_seconds: 20
+    entrypoint: endpoint_inventory
+    input_schema:
+      type: object
+      properties: {}
+    output_schema:
+      type: object
+      required: [unique_endpoints, auth_schemes, inventory]
+      properties:
+        unique_endpoints: {type: integer}
+        auth_schemes: {type: array}
+        inventory: {type: array}
+
+  - name: schema_inference
+    description: "Infer an OpenAPI 3.0 specification from captured HAR request and response payloads."
+    risk_level: safe
+    timeout_seconds: 25
+    entrypoint: schema_inference
+    input_schema:
+      type: object
+      properties:
+        title:
+          type: string
+          default: "Inferred API"
+        version:
+          type: string
+          default: "1.0.0"
+    output_schema:
+      type: object
+      required: [openapi, endpoint_count, spec]
+      properties:
+        openapi: {type: string}
+        endpoint_count: {type: integer}
+        spec: {type: object}
+
+  - name: request_replay
+    description: "Replay an HTTP request against a scoped host, honoring rate limits and HTTP 429."
+    risk_level: network
+    timeout_seconds: 15
+    entrypoint: request_replay
+    input_schema:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string}
+        method: {type: string, default: "GET"}
+        headers: {type: object, default: {}}
+        body: {type: string, default: ""}
+        rate_limit_rps: {type: number, default: 2.0}
+    output_schema:
+      type: object
+      required: [url, method, status_code, headers]
+      properties:
+        url: {type: string}
+        method: {type: string}
+        status_code: {type: integer}
+        headers: {type: object}
+        body_preview: {type: string}
+
+  - name: parameter_fuzz
+    description: "Fuzz query/body parameters on a scoped endpoint within user-set rate limits."
+    risk_level: network
+    timeout_seconds: 30
+    entrypoint: parameter_fuzz
+    input_schema:
+      type: object
+      required: [url, param_name, values]
+      properties:
+        url: {type: string}
+        param_name: {type: string}
+        values: {type: array}
+        rate_limit_rps: {type: number, default: 2.0}
+    output_schema:
+      type: object
+      required: [url, tested, results]
+      properties:
+        url: {type: string}
+        tested: {type: integer}
+        results: {type: array}

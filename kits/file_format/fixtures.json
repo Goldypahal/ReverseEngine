@@ -1,0 +1,20 @@
+[
+  {
+    "probe": "hex_view",
+    "params": {"offset": 0, "length": 32},
+    "artifacts": ["kit.yaml"],
+    "expected_exit_code": 0
+  },
+  {
+    "probe": "entropy_map",
+    "params": {"chunk_size": 64},
+    "artifacts": ["kit.yaml"],
+    "expected_exit_code": 0
+  },
+  {
+    "probe": "string_extraction",
+    "params": {"min_length": 4},
+    "artifacts": ["kit.yaml"],
+    "expected_exit_code": 0
+  }
+]

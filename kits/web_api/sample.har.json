@@ -1,0 +1,30 @@
+{
+  "log": {
+    "version": "1.2",
+    "entries": [
+      {
+        "request": {
+          "method": "GET",
+          "url": "https://api.example.test/v1/items",
+          "headers": [{"name": "Authorization", "value": "Bearer tok_123"}]
+        },
+        "response": {
+          "status": 200,
+          "content": {"text": "{\"items\":[{\"id\":1,\"name\":\"widget\"}]}"}
+        }
+      },
+      {
+        "request": {
+          "method": "POST",
+          "url": "https://api.example.test/v1/items",
+          "headers": [{"name": "Authorization", "value": "Bearer tok_123"}],
+          "postData": {"text": "{\"name\":\"gadget\"}"}
+        },
+        "response": {
+          "status": 201,
+          "content": {"text": "{\"id\":2,\"name\":\"gadget\"}"}
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+[
+  {
+    "probe": "har_import",
+    "params": {},
+    "artifacts": ["sample.har.json"],
+    "expected_exit_code": 0
+  },
+  {
+    "probe": "endpoint_inventory",
+    "params": {},
+    "artifacts": ["sample.har.json"],
+    "expected_exit_code": 0
+  },
+  {
+    "probe": "schema_inference",
+    "params": {"title": "Sample API"},
+    "artifacts": ["sample.har.json"],
+    "expected_exit_code": 0
+  }
+]

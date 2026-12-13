@@ -1,0 +1,610 @@
+from typing import Any
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import create_access_token, get_current_user, hash_password
+from app.api.schemas import (
+    CheckpointAnswerRequest,
+    CommentRequest,
+    CreateInvestigationRequest,
+    ForkRequest,
+    LoginRequest,
+    PruneRequest,
+    RegisterRequest,
+    VerdictRequest,
+)
+from app.db.audit import append_event, export_events_jsonl, verify_hash_chain
+from app.db.models import (
+    Artifact,
+    Branch,
+    Edge,
+    Finding,
+    Investigation,
+    ModelCall,
+    Node,
+    ProbeRun,
+    StuckEvent,
+    User,
+)
+from app.db.session import get_db
+from app.db.storage import delete_investigation_artifacts, store_artifact_bytes
+from app.engine.agent import run_single_step, runner
+from app.engine.safety import detect_prompt_injection
+from app.engine.spec_generator import generate_living_spec_markdown, render_minimal_pdf, render_spec_html
+from app.engine.ws_manager import ws_manager
+from app.llm.adapter import get_llm_adapter
+from app.probes.sdk import KitRegistry, execute_probe, run_kit_fixture_tests
+
+router = APIRouter()
+
+
+def _auto_classify_target(filename: str | None, text_hint: str = "") -> str:
+    fn = (filename or "").lower()
+    hint = text_hint.lower()
+    if fn.endswith((".har", ".har.json")) or "api" in hint or "http" in hint or "endpoint" in hint:
+        return "web_api"
+    if fn.endswith((".pcap", ".pcapng")):
+        return "network_capture"
+    if fn.endswith((".exe", ".elf", ".so", ".dll", ".dylib")):
+        return "binary"
+    return "file_format"
+
+
+@router.post("/auth/register")
+async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
+    existing = await db.execute(select(User).where(User.email == req.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    user = User(email=req.email, name=req.name, role=req.role, password_hash=hash_password(req.password))
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return {"id": user.id, "email": user.email, "name": user.name, "role": user.role, "token": create_access_token(user.id, user.role)}
+
+
+@router.post("/auth/login")
+async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(User).where(User.email == req.email))
+    user = res.scalar_one_or_none()
+    if not user or user.password_hash != hash_password(req.password):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return {"id": user.id, "email": user.email, "name": user.name, "role": user.role, "token": create_access_token(user.id, user.role)}
+
+
+@router.get("/kits")
+async def list_kits():
+    return {"kits": runner.registry.list_kits()}
+
+
+@router.post("/kits/test")
+async def test_kits():
+    return run_kit_fixture_tests()
+
+
+@router.get("/investigations")
+async def list_investigations(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    res = await db.execute(select(Investigation).order_by(Investigation.created_at.desc()))
+    invs = list(res.scalars().all())
+    return {
+        "investigations": [
+            {
+                "id": i.id,
+                "title": i.title,
+                "goal": i.goal,
+                "target_type": i.target_type,
+                "autonomy_level": i.autonomy_level,
+                "status": i.status,
+                "created_at": i.created_at.isoformat(),
+            }
+            for i in invs
+        ]
+    }
+
+
+@router.post("/investigations")
+async def create_investigation(
+    req: CreateInvestigationRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    target_type = req.target_type or _auto_classify_target(None, req.goal)
+    inv = Investigation(
+        owner_id=user.id,
+        title=req.title,
+        goal=req.goal,
+        target_type=target_type,
+        autonomy_level=req.autonomy_level,
+        budgets=req.budgets,
+        permission_basis=req.permission_basis,
+        permission_accepted=req.permission_accepted,
+        scope_hosts=req.scope_hosts,
+        context_notes=req.context_notes,
+        status="draft",
+    )
+    db.add(inv)
+    await db.flush()
+
+    root_branch = Branch(investigation_id=inv.id, active=True, hint="Main investigation branch")
+    db.add(root_branch)
+    await db.flush()
+
+    obs = Node(
+        investigation_id=inv.id,
+        branch_id=root_branch.id,
+        type="observation",
+        title="Investigation initialized",
+        body=f"Goal: {inv.goal}\nTarget type: {inv.target_type}\nPermission: {inv.permission_basis}",
+        confidence=1.0,
+        status="confirmed",
+        created_by="user",
+    )
+    db.add(obs)
+    await db.flush()
+
+    await append_event(
+        db,
+        inv.id,
+        user.email,
+        "investigation_created",
+        {"title": inv.title, "target_type": inv.target_type, "permission_basis": inv.permission_basis, "permission_accepted": inv.permission_accepted},
+    )
+    await db.commit()
+    return {
+        "id": inv.id,
+        "title": inv.title,
+        "target_type": inv.target_type,
+        "status": inv.status,
+        "branch_id": root_branch.id,
+        "proposed_kits": [k.manifest.name for k in runner.registry.kits_for_target_type(inv.target_type)],
+    }
+
+
+@router.post("/investigations/{investigation_id}/artifacts")
+async def upload_artifact(
+    investigation_id: str,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    data = await file.read()
+    uri, sha256, size = store_artifact_bytes(investigation_id, file.filename or "upload.bin", data)
+    art = Artifact(
+        investigation_id=investigation_id,
+        filename=file.filename or "upload.bin",
+        sha256=sha256,
+        size=size,
+        mime=file.content_type or "application/octet-stream",
+        storage_uri=uri,
+        source="upload",
+    )
+    db.add(art)
+    if inv.status == "draft":
+        inv.target_type = _auto_classify_target(file.filename, inv.goal)
+    await append_event(db, inv.id, user.email, "artifact_uploaded", {"filename": art.filename, "sha256": sha256, "size": size})
+    hits = detect_prompt_injection(data[:262144].decode("utf-8", errors="ignore"))
+    if hits:
+        await append_event(db, inv.id, "system", "prompt_injection_detected", {"filename": art.filename, "patterns": hits})
+    await db.commit()
+    return {"id": art.id, "filename": art.filename, "sha256": art.sha256, "size": art.size, "target_type": inv.target_type}
+
+
+@router.get("/investigations/{investigation_id}")
+async def get_investigation(investigation_id: str, db: AsyncSession = Depends(get_db)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    arts = list((await db.execute(select(Artifact).where(Artifact.investigation_id == investigation_id))).scalars().all())
+    mcs = list((await db.execute(select(ModelCall).where(ModelCall.investigation_id == investigation_id))).scalars().all())
+    return {
+        "id": inv.id,
+        "title": inv.title,
+        "goal": inv.goal,
+        "target_type": inv.target_type,
+        "autonomy_level": inv.autonomy_level,
+        "budgets": inv.budgets,
+        "permission_basis": inv.permission_basis,
+        "permission_accepted": inv.permission_accepted,
+        "scope_hosts": inv.scope_hosts,
+        "status": inv.status,
+        "spent_cost_usd": round(sum(m.cost_usd for m in mcs), 6),
+        "artifacts": [{"id": a.id, "filename": a.filename, "sha256": a.sha256, "size": a.size} for a in arts],
+    }
+
+
+@router.delete("/investigations/{investigation_id}")
+async def delete_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    await db.delete(inv)
+    await db.commit()
+    delete_investigation_artifacts(investigation_id)
+    return {"deleted": True, "id": investigation_id}
+
+
+@router.post("/investigations/{investigation_id}/start")
+async def start_investigation(
+    investigation_id: str,
+    sync_steps: int = Query(default=0, ge=0, le=20),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    if not inv.permission_accepted:
+        raise HTTPException(status_code=400, detail="SR-01: Permission declaration must be accepted before starting")
+    inv.status = "running"
+    await append_event(db, inv.id, user.email, "investigation_started", {})
+    await db.commit()
+
+    if sync_steps > 0:
+        adapter = get_llm_adapter()
+        for _ in range(sync_steps):
+            cont = await run_single_step(db, inv.id, runner.registry, adapter)
+            await db.commit()
+            if not cont:
+                break
+        await db.refresh(inv)
+        return {"status": inv.status}
+
+    await runner.start(investigation_id)
+    return {"status": "running"}
+
+
+@router.post("/investigations/{investigation_id}/pause")
+async def pause_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    inv.status = "paused"
+    await append_event(db, inv.id, user.email, "investigation_paused", {})
+    await db.commit()
+    return {"status": inv.status}
+
+
+@router.post("/investigations/{investigation_id}/resume")
+async def resume_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    inv.status = "running"
+    await append_event(db, inv.id, user.email, "investigation_resumed", {})
+    await db.commit()
+    await runner.start(investigation_id)
+    return {"status": "running"}
+
+
+@router.post("/investigations/{investigation_id}/stop")
+async def stop_investigation(investigation_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    inv.status = "stopped"
+    await append_event(db, inv.id, user.email, "investigation_stopped", {})
+    await db.commit()
+    return {"status": "stopped"}
+
+
+@router.get("/investigations/{investigation_id}/graph")
+async def get_graph(investigation_id: str, db: AsyncSession = Depends(get_db)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    nodes = list((await db.execute(select(Node).where(Node.investigation_id == investigation_id).order_by(Node.created_at.asc()))).scalars().all())
+    edges = list((await db.execute(select(Edge).where(Edge.investigation_id == investigation_id))).scalars().all())
+    branches = list((await db.execute(select(Branch).where(Branch.investigation_id == investigation_id))).scalars().all())
+    findings = list((await db.execute(select(Finding).where(Finding.investigation_id == investigation_id))).scalars().all())
+    stuck_events = list((await db.execute(select(StuckEvent).where(StuckEvent.investigation_id == investigation_id))).scalars().all())
+    mcs = list((await db.execute(select(ModelCall).where(ModelCall.investigation_id == investigation_id))).scalars().all())
+    return {
+        "investigation_status": inv.status,
+        "spent_cost_usd": round(sum(m.cost_usd for m in mcs), 6),
+        "nodes": [
+            {
+                "id": n.id,
+                "branch_id": n.branch_id,
+                "parent_ids": n.parent_ids,
+                "type": n.type,
+                "title": n.title,
+                "body": n.body,
+                "confidence": n.confidence,
+                "status": n.status,
+                "created_by": n.created_by,
+                "metadata": n.metadata_json,
+                "created_at": n.created_at.isoformat(),
+            }
+            for n in nodes
+        ],
+        "edges": [{"id": e.id, "from_node": e.from_node, "to_node": e.to_node, "relation": e.relation} for e in edges],
+        "branches": [{"id": b.id, "forked_from_node": b.forked_from_node, "hint": b.hint, "active": b.active, "pruned_reason": b.pruned_reason} for b in branches],
+        "findings": [
+            {
+                "id": f.id,
+                "node_id": f.node_id,
+                "statement": f.statement,
+                "confidence": f.confidence,
+                "evidence_for": f.evidence_for,
+                "evidence_against": f.evidence_against,
+                "human_verdict": f.human_verdict,
+            }
+            for f in findings
+        ],
+        "stuck_events": [
+            {
+                "id": s.id,
+                "node_id": s.node_id,
+                "trigger": s.trigger,
+                "summary": s.summary,
+                "questions": s.questions,
+                "resolved_by_node": s.resolved_by_node,
+            }
+            for s in stuck_events
+        ],
+    }
+
+
+@router.post("/nodes/{node_id}/comments")
+async def add_comment(node_id: str, req: CommentRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    target = await db.get(Node, node_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Node not found")
+    c_node = Node(
+        investigation_id=target.investigation_id,
+        branch_id=target.branch_id,
+        parent_ids=[target.id],
+        type="comment",
+        title=req.title,
+        body=req.body,
+        confidence=1.0,
+        status="active",
+        created_by="user",
+    )
+    db.add(c_node)
+    await db.flush()
+    db.add(Edge(investigation_id=target.investigation_id, from_node=c_node.id, to_node=target.id, relation="answers"))
+    await append_event(db, target.investigation_id, user.email, "comment_added", {"target_node_id": node_id, "comment_node_id": c_node.id, "body": req.body})
+    await db.commit()
+    return {"id": c_node.id, "type": "comment", "title": c_node.title, "body": c_node.body}
+
+
+@router.post("/nodes/{node_id}/prune")
+async def prune_branch(node_id: str, req: PruneRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    node = await db.get(Node, node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="Node not found")
+    branch = await db.get(Branch, node.branch_id)
+    if branch:
+        branch.active = False
+        branch.pruned_reason = req.reason
+    node.status = "pruned"
+    await append_event(db, node.investigation_id, user.email, "branch_pruned", {"node_id": node_id, "branch_id": node.branch_id, "reason": req.reason})
+    await db.commit()
+    return {"pruned": True, "branch_id": node.branch_id, "reason": req.reason}
+
+
+@router.post("/nodes/{node_id}/fork")
+async def fork_branch(node_id: str, req: ForkRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    node = await db.get(Node, node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="Node not found")
+    new_branch = Branch(
+        investigation_id=node.investigation_id,
+        forked_from_node=node.id,
+        hint=req.hint,
+        active=True,
+    )
+    db.add(new_branch)
+    await db.flush()
+    fork_obs = Node(
+        investigation_id=node.investigation_id,
+        branch_id=new_branch.id,
+        parent_ids=[node.id],
+        type="observation",
+        title="Forked branch",
+        body=f"Forked from node {node.title}. Hint: {req.hint or 'none'}",
+        confidence=1.0,
+        status="active",
+        created_by="user",
+    )
+    db.add(fork_obs)
+    await db.flush()
+    db.add(Edge(investigation_id=node.investigation_id, from_node=node.id, to_node=fork_obs.id, relation="derived_from"))
+    await append_event(db, node.investigation_id, user.email, "branch_forked", {"from_node": node.id, "new_branch_id": new_branch.id, "hint": req.hint})
+    await db.commit()
+    return {"branch_id": new_branch.id, "forked_from_node": node.id, "hint": req.hint}
+
+
+@router.post("/nodes/{node_id}/rewind")
+async def rewind_to_node(node_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Rewind to any node; later nodes are kept as an inactive branch, never deleted (FR-43)."""
+    node = await db.get(Node, node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="Node not found")
+    old_branch = await db.get(Branch, node.branch_id)
+    if old_branch:
+        old_branch.active = False
+        old_branch.pruned_reason = f"Rewound to node {node.id}"
+    new_branch = Branch(
+        investigation_id=node.investigation_id,
+        forked_from_node=node.id,
+        hint=f"Rewound to {node.title}",
+        active=True,
+    )
+    db.add(new_branch)
+    await db.flush()
+    await append_event(db, node.investigation_id, user.email, "rewound", {"to_node": node.id, "new_branch_id": new_branch.id})
+    await db.commit()
+    return {"rewound_to": node.id, "new_branch_id": new_branch.id}
+
+
+@router.post("/nodes/{node_id}/approve")
+async def approve_probe_node(node_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    node = await db.get(Node, node_id)
+    if not node or node.type != "probe":
+        raise HTTPException(status_code=404, detail="Probe node not found")
+    meta = node.metadata_json or {}
+    tool_name = meta.get("tool_name")
+    params = meta.get("params", {})
+    arts = list((await db.execute(select(Artifact).where(Artifact.investigation_id == node.investigation_id))).scalars().all())
+    inv = await db.get(Investigation, node.investigation_id)
+    exec_res = execute_probe(runner.registry, tool_name, params, [a.storage_uri for a in arts], scope_hosts=inv.scope_hosts if inv else [])
+    node.status = "confirmed" if exec_res.exit_code == 0 else "refuted"
+    pr = ProbeRun(
+        investigation_id=node.investigation_id,
+        node_id=node.id,
+        kit=tool_name.split("__")[0],
+        probe=tool_name.split("__")[1],
+        params=params,
+        tool_version=exec_res.tool_version,
+        command=exec_res.command,
+        exit_code=exec_res.exit_code,
+        duration_ms=exec_res.duration_ms,
+        approved_by=user.email,
+    )
+    db.add(pr)
+    res_node = Node(
+        investigation_id=node.investigation_id,
+        branch_id=node.branch_id,
+        parent_ids=[node.id],
+        type="result",
+        title=f"Result: {tool_name} (exit {exec_res.exit_code})",
+        body=exec_res.stdout[:2000] if exec_res.stdout else exec_res.stderr[:2000],
+        confidence=0.8 if exec_res.exit_code == 0 else 0.2,
+        status="confirmed" if exec_res.exit_code == 0 else "refuted",
+        created_by="agent",
+        metadata_json={"output": exec_res.output},
+    )
+    db.add(res_node)
+    if inv and inv.status == "waiting":
+        inv.status = "running"
+    await append_event(db, node.investigation_id, user.email, "probe_approved", {"node_id": node.id, "approved_by": user.email, "exit_code": exec_res.exit_code})
+    await db.commit()
+    return {"approved": True, "exit_code": exec_res.exit_code, "result_node_id": res_node.id}
+
+
+@router.post("/findings/{finding_id}/verdict")
+async def set_finding_verdict(finding_id: str, req: VerdictRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    f = await db.get(Finding, finding_id)
+    if not f:
+        raise HTTPException(status_code=404, detail="Finding not found")
+    f.human_verdict = req.verdict
+    node = await db.get(Node, f.node_id)
+    if node:
+        node.status = "confirmed" if req.verdict == "confirmed" else "refuted"
+    await append_event(db, f.investigation_id, user.email, "finding_verdict", {"finding_id": finding_id, "verdict": req.verdict})
+    await db.commit()
+    return {"id": f.id, "human_verdict": f.human_verdict}
+
+
+@router.get("/nodes/{node_id}/why")
+async def why_node(node_id: str, db: AsyncSession = Depends(get_db)):
+    """Answer 'why did you do this?' for any node (FR-62)."""
+    node = await db.get(Node, node_id)
+    if not node:
+        raise HTTPException(status_code=404, detail="Node not found")
+    parents = []
+    for pid in node.parent_ids or []:
+        p = await db.get(Node, pid)
+        if p:
+            parents.append({"id": p.id, "type": p.type, "title": p.title, "body": p.body})
+    return {
+        "node_id": node.id,
+        "type": node.type,
+        "title": node.title,
+        "reasoning": node.body,
+        "metadata": node.metadata_json,
+        "parent_evidence": parents,
+    }
+
+
+@router.post("/checkpoints/{checkpoint_id}/answer")
+async def answer_checkpoint(checkpoint_id: str, req: CheckpointAnswerRequest, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    """Answer a stuck event checkpoint (FR-54)."""
+    cp_node = await db.get(Node, checkpoint_id)
+    if not cp_node:
+        raise HTTPException(status_code=404, detail="Checkpoint node not found")
+    cp_node.status = "confirmed"
+    ans_node = Node(
+        investigation_id=cp_node.investigation_id,
+        branch_id=cp_node.branch_id,
+        parent_ids=[cp_node.id],
+        type="comment",
+        title="Checkpoint Answer",
+        body=req.answer,
+        confidence=1.0,
+        status="confirmed",
+        created_by="user",
+    )
+    db.add(ans_node)
+    await db.flush()
+    db.add(Edge(investigation_id=cp_node.investigation_id, from_node=ans_node.id, to_node=cp_node.id, relation="answers"))
+
+    se_res = await db.execute(select(StuckEvent).where(StuckEvent.node_id == cp_node.id))
+    se = se_res.scalar_one_or_none()
+    if se:
+        se.resolved_by_node = ans_node.id
+
+    inv = await db.get(Investigation, cp_node.investigation_id)
+    if inv:
+        inv.status = "stopped" if req.action == "stop" else "running"
+
+    await append_event(db, cp_node.investigation_id, user.email, "checkpoint_answered", {"checkpoint_id": checkpoint_id, "answer_node_id": ans_node.id, "action": req.action})
+    await db.commit()
+    return {"resolved": True, "answer_node_id": ans_node.id, "investigation_status": inv.status if inv else "unknown"}
+
+
+@router.get("/investigations/{investigation_id}/spec")
+async def export_spec(investigation_id: str, format: str = Query(default="md", pattern="^(md|html|pdf)$"), db: AsyncSession = Depends(get_db)):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    findings = list((await db.execute(select(Finding).where(Finding.investigation_id == investigation_id))).scalars().all())
+    prs = list((await db.execute(select(ProbeRun).where(ProbeRun.investigation_id == investigation_id))).scalars().all())
+    res_nodes = list((await db.execute(select(Node).where(Node.investigation_id == investigation_id, Node.type == "result"))).scalars().all())
+    node_outputs = {n.parent_ids[0]: (n.metadata_json or {}).get("output", {}) for n in res_nodes if n.parent_ids}
+
+    md_text = generate_living_spec_markdown(
+        investigation={"id": inv.id, "title": inv.title, "target_type": inv.target_type, "goal": inv.goal, "permission_basis": inv.permission_basis},
+        findings=[
+            {
+                "statement": f.statement,
+                "confidence": f.confidence,
+                "evidence_for": f.evidence_for,
+                "human_verdict": f.human_verdict,
+            }
+            for f in findings
+        ],
+        probe_runs=[{"probe": pr.probe, "output_preview": node_outputs.get(pr.node_id, {})} for pr in prs],
+    )
+    if format == "html":
+        return HTMLResponse(content=render_spec_html(md_text, inv.title))
+    if format == "pdf":
+        return Response(content=render_minimal_pdf(md_text), media_type="application/pdf")
+    return PlainTextResponse(content=md_text, media_type="text/markdown")
+
+
+@router.get("/investigations/{investigation_id}/events")
+async def get_events_jsonl(investigation_id: str, db: AsyncSession = Depends(get_db)):
+    text = await export_events_jsonl(db, investigation_id)
+    return PlainTextResponse(content=text, media_type="application/x-ndjson")
+
+
+@router.get("/investigations/{investigation_id}/events/verify")
+async def verify_events(investigation_id: str, db: AsyncSession = Depends(get_db)):
+    return await verify_hash_chain(db, investigation_id)
+
+
+@router.websocket("/investigations/{investigation_id}/stream")
+async def stream_investigation(websocket: WebSocket, investigation_id: str):
+    await ws_manager.connect(investigation_id, websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(investigation_id, websocket)

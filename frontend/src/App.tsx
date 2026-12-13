@@ -1,0 +1,477 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ReactFlow, { Background, Controls, Edge, MiniMap, Node } from "reactflow";
+import "reactflow/dist/style.css";
+import {
+  AlertTriangle,
+  Check,
+  FileText,
+  GitBranch,
+  Moon,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Scissors,
+  ShieldCheck,
+  Square,
+  Sun,
+  X,
+} from "lucide-react";
+import { api, API_BASE } from "./api";
+import { GraphData, GraphNode, InvestigationSummary } from "./types";
+
+const TYPE_COLORS: Record<string, string> = {
+  observation: "#0ea5e9",
+  hypothesis: "#8b5cf6",
+  probe: "#f59e0b",
+  result: "#10b981",
+  finding: "#22c55e",
+  comment: "#64748b",
+  checkpoint: "#ef4444",
+};
+
+export default function App() {
+  const [theme, setTheme] = useState<"light" | "dark">("dark");
+  const [investigations, setInvestigations] = useState<InvestigationSummary[]>([]);
+  const [activeId, setActiveId] = useState<string>("");
+  const [graph, setGraph] = useState<GraphData | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"graph" | "timeline">("graph");
+  const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [commentText, setCommentText] = useState("");
+  const [cpAnswer, setCpAnswer] = useState("");
+  const [whyInfo, setWhyInfo] = useState<string | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+
+  // Create form state
+  const [newTitle, setNewTitle] = useState("Sample Binary Investigation");
+  const [newGoal, setNewGoal] = useState("Document this file format so I can write a parser");
+  const [newAutonomy, setNewAutonomy] = useState("guided");
+  const [newPermission, setNewPermission] = useState("own_it");
+  const [permissionAccepted, setPermissionAccepted] = useState(true);
+  const [uploadFiles, setUploadFiles] = useState<FileList | null>(null);
+
+  const commentInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  const refreshList = useCallback(async () => {
+    const res = await api.listInvestigations();
+    setInvestigations(res.investigations);
+    if (!activeId && res.investigations.length > 0) {
+      setActiveId(res.investigations[0].id);
+    }
+  }, [activeId]);
+
+  const refreshGraph = useCallback(async () => {
+    if (!activeId) return;
+    const data = await api.getGraph(activeId);
+    setGraph(data);
+  }, [activeId]);
+
+  useEffect(() => {
+    refreshList();
+  }, [refreshList]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    refreshGraph();
+    const wsUrl = API_BASE.replace(/^http/, "ws") + `/investigations/${activeId}/stream`;
+    const ws = new WebSocket(wsUrl);
+    ws.onmessage = () => {
+      refreshGraph();
+    };
+    const timer = setInterval(refreshGraph, 2500);
+    return () => {
+      ws.close();
+      clearInterval(timer);
+    };
+  }, [activeId, refreshGraph]);
+
+  const selectedNode: GraphNode | undefined = useMemo(
+    () => graph?.nodes.find((n) => n.id === selectedNodeId),
+    [graph, selectedNodeId]
+  );
+
+  const waitingCheckpoint = useMemo(
+    () => graph?.nodes.find((n) => n.type === "checkpoint" && n.status === "waiting_for_human"),
+    [graph]
+  );
+
+  const waitingProbe = useMemo(
+    () => graph?.nodes.find((n) => n.type === "probe" && n.status === "waiting_for_human"),
+    [graph]
+  );
+
+  // Keyboard shortcuts (UI-04)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement)?.tagName)) return;
+      if (e.code === "Space" && activeId) {
+        e.preventDefault();
+        if (graph?.investigation_status === "running") api.pause(activeId).then(refreshGraph);
+        else api.resume(activeId).then(refreshGraph);
+      } else if (e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        commentInputRef.current?.focus();
+      } else if (e.key.toLowerCase() === "a" && waitingProbe) {
+        api.approveNode(waitingProbe.id).then(refreshGraph);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeId, graph, waitingProbe, refreshGraph]);
+
+  const filteredNodes = useMemo(() => {
+    if (!graph) return [];
+    return graph.nodes.filter((n) => typeFilter === "all" || n.type === typeFilter);
+  }, [graph, typeFilter]);
+
+  const rfNodes: Node[] = useMemo(() => {
+    return filteredNodes.map((n, idx) => ({
+      id: n.id,
+      position: { x: (idx % 3) * 280 + 40, y: Math.floor(idx / 3) * 140 + 30 },
+      data: {
+        label: (
+          <div className={`node-card node-status-${n.status}`}>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+              <span className="badge" style={{ borderColor: TYPE_COLORS[n.type], color: TYPE_COLORS[n.type] }}>
+                {n.type}
+              </span>
+              <span style={{ opacity: 0.7 }}>{Math.round(n.confidence * 100)}%</span>
+            </div>
+            <div style={{ fontWeight: 600 }}>{n.title}</div>
+          </div>
+        ),
+      },
+    }));
+  }, [filteredNodes]);
+
+  const rfEdges: Edge[] = useMemo(() => {
+    if (!graph) return [];
+    const visible = new Set(filteredNodes.map((n) => n.id));
+    return graph.edges
+      .filter((e) => visible.has(e.from_node) && visible.has(e.to_node))
+      .map((e) => ({
+        id: e.id,
+        source: e.from_node,
+        target: e.to_node,
+        label: e.relation,
+        animated: e.relation === "tests",
+      }));
+  }, [graph, filteredNodes]);
+
+  async function handleCreateInvestigation(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await api.createInvestigation({
+      title: newTitle,
+      goal: newGoal,
+      autonomy_level: newAutonomy,
+      permission_basis: newPermission,
+      permission_accepted: permissionAccepted,
+    });
+    if (uploadFiles) {
+      for (let i = 0; i < uploadFiles.length; i++) {
+        await api.uploadArtifact(res.id, uploadFiles[i]);
+      }
+    }
+    setShowCreate(false);
+    setActiveId(res.id);
+    await refreshList();
+    await api.start(res.id);
+    await refreshGraph();
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-group">
+          <strong>ReverseScope</strong>
+          <select value={activeId} onChange={(e) => setActiveId(e.target.value)} aria-label="Select investigation">
+            <option value="">-- Select investigation --</option>
+            {investigations.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.title} ({i.status})
+              </option>
+            ))}
+          </select>
+          <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
+            <Plus size={14} /> New
+          </button>
+        </div>
+
+        {activeId && graph && (
+          <div className="topbar-group">
+            <span className="badge">{graph.investigation_status}</span>
+            <span className="badge">Cost: ${graph.spent_cost_usd.toFixed(4)}</span>
+            {graph.investigation_status === "running" ? (
+              <button className="btn" onClick={() => api.pause(activeId).then(refreshGraph)}>
+                <Pause size={14} /> Pause
+              </button>
+            ) : (
+              <button className="btn" onClick={() => api.start(activeId).then(refreshGraph)}>
+                <Play size={14} /> Start
+              </button>
+            )}
+            <button className="btn" onClick={() => api.stop(activeId).then(refreshGraph)}>
+              <Square size={14} /> Stop
+            </button>
+            <a className="btn" href={`${API_BASE}/investigations/${activeId}/spec?format=md`} target="_blank" rel="noreferrer">
+              <FileText size={14} /> Spec MD
+            </a>
+            <a className="btn" href={`${API_BASE}/investigations/${activeId}/spec?format=html`} target="_blank" rel="noreferrer">
+              Spec HTML
+            </a>
+            <button
+              className="btn"
+              onClick={async () => {
+                const v = await api.verifyEvents(activeId);
+                alert(`Audit Hash Chain Valid: ${v.valid} (${v.checked_count} events)`);
+              }}
+            >
+              <ShieldCheck size={14} /> Verify Log
+            </button>
+          </div>
+        )}
+
+        <button className="btn" onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))} aria-label="Toggle theme">
+          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
+      </header>
+
+      {(waitingCheckpoint || waitingProbe) && (
+        <div className="checkpoint-banner">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <AlertTriangle size={18} />
+            <div>
+              <strong>{waitingCheckpoint ? "Stuck Checkpoint:" : "Approval Required:"}</strong>{" "}
+              {waitingCheckpoint ? waitingCheckpoint.body : waitingProbe?.title}
+            </div>
+          </div>
+          <div className="topbar-group">
+            {waitingCheckpoint && (
+              <>
+                <input
+                  placeholder="Answer or hint..."
+                  value={cpAnswer}
+                  onChange={(e) => setCpAnswer(e.target.value)}
+                />
+                <button
+                  className="btn btn-primary"
+                  onClick={() => api.answerCheckpoint(waitingCheckpoint.id, cpAnswer || "Continue", "continue").then(refreshGraph)}
+                >
+                  Continue
+                </button>
+              </>
+            )}
+            {waitingProbe && (
+              <button className="btn btn-primary" onClick={() => api.approveNode(waitingProbe.id).then(refreshGraph)}>
+                <Check size={14} /> Approve Probe (A)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <main className="workspace">
+        {/* Left Pane: Activity Feed & Findings */}
+        <aside className="pane">
+          <div className="pane-header">Activity Feed & Findings</div>
+          {graph?.nodes.map((n) => (
+            <div
+              key={n.id}
+              className={`feed-item ${selectedNodeId === n.id ? "selected" : ""}`}
+              onClick={() => setSelectedNodeId(n.id)}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span className="badge">{n.type}</span>
+                <span style={{ fontSize: "0.72rem", opacity: 0.75 }}>{n.status}</span>
+              </div>
+              <div style={{ marginTop: 4, fontWeight: 500 }}>{n.title}</div>
+            </div>
+          ))}
+        </aside>
+
+        {/* Center Pane: Interactive Investigation Map */}
+        <section style={{ position: "relative", minHeight: 0 }}>
+          <div
+            style={{
+              position: "absolute",
+              top: 10,
+              left: 10,
+              zIndex: 10,
+              display: "flex",
+              gap: 6,
+            }}
+          >
+            <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Filter by node type">
+              <option value="all">All Types</option>
+              <option value="hypothesis">Hypotheses</option>
+              <option value="probe">Probes</option>
+              <option value="result">Results</option>
+              <option value="finding">Findings</option>
+              <option value="checkpoint">Checkpoints</option>
+            </select>
+            <button className="btn" onClick={() => setViewMode((m) => (m === "graph" ? "timeline" : "graph"))}>
+              {viewMode === "graph" ? "Timeline View" : "Graph View"}
+            </button>
+          </div>
+
+          {viewMode === "graph" ? (
+            <ReactFlow
+              nodes={rfNodes}
+              edges={rfEdges}
+              onNodeClick={(_, node) => setSelectedNodeId(node.id)}
+              fitView
+            >
+              <Background />
+              <Controls />
+              <MiniMap />
+            </ReactFlow>
+          ) : (
+            <div style={{ padding: "3.5rem 1rem 1rem", overflowY: "auto", height: "100%" }}>
+              {filteredNodes.map((n) => (
+                <div key={n.id} className="feed-item" onClick={() => setSelectedNodeId(n.id)}>
+                  <span className="badge">{n.type}</span> <strong>{n.title}</strong>
+                  <div style={{ fontSize: "0.78rem", opacity: 0.8 }}>{n.body.slice(0, 140)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Right Pane: Node Detail & Steering */}
+        <aside className="pane pane-right">
+          <div className="pane-header">Node Detail & Steering</div>
+          {selectedNode ? (
+            <div style={{ padding: "0.85rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+              <div>
+                <span className="badge">{selectedNode.type}</span>{" "}
+                <span className="badge">{selectedNode.status}</span>
+                <h3 style={{ margin: "0.4rem 0" }}>{selectedNode.title}</h3>
+                <div style={{ fontSize: "0.8rem", opacity: 0.8 }}>
+                  Confidence: {(selectedNode.confidence * 100).toFixed(0)}% · By: {selectedNode.created_by}
+                </div>
+              </div>
+
+              <div className="code-block">{selectedNode.body || "(no body)"}</div>
+
+              {/* Steering Context Actions (UI-02) */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const reason = prompt("Reason to prune branch:") || "Pruned by investigator";
+                    api.prune(selectedNode.id, reason).then(refreshGraph);
+                  }}
+                >
+                  <Scissors size={13} /> Prune
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    const hint = prompt("Hint for forked branch:") || "";
+                    api.fork(selectedNode.id, hint).then(refreshGraph);
+                  }}
+                >
+                  <GitBranch size={13} /> Fork
+                </button>
+                <button className="btn" onClick={() => api.rewind(selectedNode.id).then(refreshGraph)}>
+                  <RotateCcw size={13} /> Rewind
+                </button>
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const w = await api.whyNode(selectedNode.id);
+                    setWhyInfo(JSON.stringify(w, null, 2));
+                  }}
+                >
+                  Why?
+                </button>
+              </div>
+
+              {whyInfo && <div className="code-block">{whyInfo}</div>}
+
+              {/* Comment Box (FR-40) */}
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  ref={commentInputRef}
+                  style={{ flex: 1 }}
+                  placeholder="Add steering comment (C)..."
+                  value={commentText}
+                  onChange={(e) => setCommentText(e.target.value)}
+                />
+                <button
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    if (!commentText.trim()) return;
+                    await api.comment(selectedNode.id, commentText);
+                    setCommentText("");
+                    refreshGraph();
+                  }}
+                >
+                  Send
+                </button>
+              </div>
+
+              {/* Findings Verdict */}
+              {graph?.findings
+                .filter((f) => f.node_id === selectedNode.id)
+                .map((f) => (
+                  <div key={f.id} style={{ display: "flex", gap: 6 }}>
+                    <button className="btn btn-primary" onClick={() => api.setFindingVerdict(f.id, "confirmed").then(refreshGraph)}>
+                      <Check size={13} /> Confirm Finding
+                    </button>
+                    <button className="btn" onClick={() => api.setFindingVerdict(f.id, "rejected").then(refreshGraph)}>
+                      <X size={13} /> Reject
+                    </button>
+                  </div>
+                ))}
+            </div>
+          ) : (
+            <div style={{ padding: "1rem", opacity: 0.7, fontSize: "0.85rem" }}>
+              Select a node on the investigation map to inspect reasoning, raw evidence, and steering controls.
+            </div>
+          )}
+        </aside>
+      </main>
+
+      {showCreate && (
+        <div className="modal-backdrop">
+          <form className="modal" onSubmit={handleCreateInvestigation}>
+            <h3 style={{ margin: 0 }}>New Investigation</h3>
+            <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="Title" required />
+            <textarea rows={3} value={newGoal} onChange={(e) => setNewGoal(e.target.value)} placeholder="Goal in plain language" required />
+            <label style={{ fontSize: "0.82rem" }}>
+              Autonomy Level:
+              <select style={{ width: "100%", marginTop: 4 }} value={newAutonomy} onChange={(e) => setNewAutonomy(e.target.value)}>
+                <option value="step">Step (approve every probe)</option>
+                <option value="guided">Guided (approve risky probes only)</option>
+                <option value="auto">Auto (checkpoints on stuck events only)</option>
+              </select>
+            </label>
+            <label style={{ fontSize: "0.82rem" }}>
+              Permission Basis (SR-01):
+              <select style={{ width: "100%", marginTop: 4 }} value={newPermission} onChange={(e) => setNewPermission(e.target.value)}>
+                <option value="own_it">I own this target</option>
+                <option value="written_authorisation">I have written authorisation</option>
+                <option value="public_research">Public / authorised research</option>
+              </select>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.82rem" }}>
+              <input type="checkbox" checked={permissionAccepted} onChange={(e) => setPermissionAccepted(e.target.checked)} required />
+              I confirm I am authorised to reverse engineer this target.
+            </label>
+            <input type="file" multiple onChange={(e) => setUploadFiles(e.target.files)} />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setShowCreate(false)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Create & Start</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

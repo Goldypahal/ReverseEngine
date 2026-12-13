@@ -1,0 +1,108 @@
+from dataclasses import dataclass
+from typing import Any
+
+from app.config import settings
+
+
+@dataclass
+class StuckCheckResult:
+    is_stuck: bool
+    trigger: str | None = None
+    summary: str = ""
+    questions: list[str] | None = None
+
+
+def evaluate_stuck_triggers(
+    probe_runs: list[dict[str, Any]],
+    confidence_history: list[float],
+    hypotheses: list[str],
+    budgets: dict[str, Any],
+    spent_cost_usd: float,
+    elapsed_seconds: float,
+    findings: list[dict[str, Any]],
+) -> StuckCheckResult:
+    """Evaluate FR-50 stuck detection rules."""
+    # 1. Same probe fails 3 times in a row
+    if len(probe_runs) >= settings.stuck_probe_repeat_failures:
+        tail = probe_runs[-settings.stuck_probe_repeat_failures :]
+        if all(r.get("exit_code", 0) != 0 for r in tail) and len({r.get("probe") for r in tail}) == 1:
+            probe_name = tail[0].get("probe", "unknown")
+            return StuckCheckResult(
+                is_stuck=True,
+                trigger="repeated_probe_failure",
+                summary=f"Probe '{probe_name}' failed {settings.stuck_probe_repeat_failures} times in a row.",
+                questions=[
+                    f"Should I try a different probe instead of '{probe_name}'?",
+                    "Are the target inputs or parameters formatted as expected?",
+                ],
+            )
+
+    # 2. Mean confidence does not rise over 8 steps
+    n_steps = settings.stuck_no_confidence_steps
+    if len(confidence_history) >= n_steps * 2:
+        prev_mean = sum(confidence_history[-n_steps * 2 : -n_steps]) / n_steps
+        curr_mean = sum(confidence_history[-n_steps:]) / n_steps
+        if curr_mean <= prev_mean + 0.001:
+            return StuckCheckResult(
+                is_stuck=True,
+                trigger="flat_confidence",
+                summary=f"Mean confidence has not risen over the last {n_steps} steps ({curr_mean:.2f} vs {prev_mean:.2f}).",
+                questions=[
+                    "Can you provide a hint about the structure or expected behavior?",
+                    "Should I fork from an earlier node or prune the current branch?",
+                ],
+            )
+
+    # 3. Hypothesis repeats
+    if len(hypotheses) >= 2 and hypotheses[-1].strip().lower() == hypotheses[-2].strip().lower():
+        return StuckCheckResult(
+            is_stuck=True,
+            trigger="repeated_hypothesis",
+            summary=f"The same hypothesis repeated: '{hypotheses[-1][:120]}'.",
+            questions=[
+                "What alternative hypothesis should I test next?",
+                "Should I stop exploring this line of inquiry?",
+            ],
+        )
+
+    # 4. 80% of any budget is used
+    ratio = settings.stuck_budget_warning_ratio
+    max_cost = float(budgets.get("max_cost_usd", 5.0))
+    max_runs = int(budgets.get("max_probe_runs", 50))
+    max_time = float(budgets.get("max_wall_seconds", 1800))
+    if max_cost > 0 and spent_cost_usd >= max_cost * ratio and spent_cost_usd < max_cost:
+        return StuckCheckResult(
+            is_stuck=True,
+            trigger="budget_80_percent_cost",
+            summary=f"LLM cost reached ${spent_cost_usd:.4f} (>= {int(ratio*100)}% of ${max_cost:.2f} budget).",
+            questions=["Continue with remaining budget, increase budget, or stop here?"],
+        )
+    if max_runs > 0 and len(probe_runs) >= int(max_runs * ratio) and len(probe_runs) < max_runs:
+        return StuckCheckResult(
+            is_stuck=True,
+            trigger="budget_80_percent_runs",
+            summary=f"Probe runs reached {len(probe_runs)} (>= {int(ratio*100)}% of {max_runs} max runs).",
+            questions=["Continue with remaining probe runs or wrap up the living spec?"],
+        )
+    if max_time > 0 and elapsed_seconds >= max_time * ratio and elapsed_seconds < max_time:
+        return StuckCheckResult(
+            is_stuck=True,
+            trigger="budget_80_percent_time",
+            summary=f"Elapsed wall-clock time reached {int(elapsed_seconds)}s (>= {int(ratio*100)}% of {int(max_time)}s).",
+            questions=["Continue or stop investigation?"],
+        )
+
+    # 5. Strongly contradicting evidence exists for a key finding
+    for f in findings:
+        if f.get("evidence_against") and f.get("confidence", 0.0) >= settings.stuck_contradiction_threshold:
+            return StuckCheckResult(
+                is_stuck=True,
+                trigger="contradicting_evidence",
+                summary=f"Finding '{f.get('statement', '')[:100]}' has contradicting evidence.",
+                questions=[
+                    "Should this finding be marked rejected or refined?",
+                    "Which evidence source should take precedence?",
+                ],
+            )
+
+    return StuckCheckResult(is_stuck=False)

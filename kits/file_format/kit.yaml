@@ -1,0 +1,156 @@
+name: file_format
+version: "1.0.0"
+description: "File format reverse engineering kit: hex view, entropy map, string extraction, structure templates, diffing, and mutation testing."
+target_types:
+  - file_format
+  - binary
+  - firmware
+probes:
+  - name: hex_view
+    description: "Inspect raw bytes of a target file in hex and ASCII."
+    risk_level: safe
+    timeout_seconds: 15
+    entrypoint: hex_view
+    input_schema:
+      type: object
+      properties:
+        offset:
+          type: integer
+          minimum: 0
+          default: 0
+        length:
+          type: integer
+          minimum: 1
+          maximum: 4096
+          default: 128
+        artifact_index:
+          type: integer
+          minimum: 0
+          default: 0
+    output_schema:
+      type: object
+      required: [offset, length, total_size, lines]
+      properties:
+        offset: {type: integer}
+        length: {type: integer}
+        total_size: {type: integer}
+        lines: {type: array}
+
+  - name: entropy_map
+    description: "Compute Shannon entropy across fixed-size chunks to detect headers, compression, or encryption."
+    risk_level: safe
+    timeout_seconds: 15
+    entrypoint: entropy_map
+    input_schema:
+      type: object
+      properties:
+        chunk_size:
+          type: integer
+          minimum: 16
+          maximum: 4096
+          default: 64
+        artifact_index:
+          type: integer
+          minimum: 0
+          default: 0
+    output_schema:
+      type: object
+      required: [chunk_size, mean_entropy, chunks]
+      properties:
+        chunk_size: {type: integer}
+        mean_entropy: {type: number}
+        chunks: {type: array}
+
+  - name: string_extraction
+    description: "Extract printable ASCII strings and their byte offsets."
+    risk_level: safe
+    timeout_seconds: 15
+    entrypoint: string_extraction
+    input_schema:
+      type: object
+      properties:
+        min_length:
+          type: integer
+          minimum: 2
+          default: 4
+        artifact_index:
+          type: integer
+          minimum: 0
+          default: 0
+    output_schema:
+      type: object
+      required: [count, strings]
+      properties:
+        count: {type: integer}
+        strings: {type: array}
+
+  - name: diff_samples
+    description: "Compare multiple uploaded sample files byte-by-byte to find constant magic bytes and variable regions."
+    risk_level: safe
+    timeout_seconds: 15
+    entrypoint: diff_samples
+    input_schema:
+      type: object
+      properties:
+        max_bytes:
+          type: integer
+          minimum: 1
+          default: 64
+    output_schema:
+      type: object
+      required: [sample_count, constant_offsets, variable_offsets, prefix_hex]
+      properties:
+        sample_count: {type: integer}
+        constant_offsets: {type: array}
+        variable_offsets: {type: array}
+        prefix_hex: {type: string}
+
+  - name: structure_template
+    description: "Parse header, length-prefixed records, and optional trailing CRC32 across all sample files and generate a Python parser stub."
+    risk_level: safe
+    timeout_seconds: 20
+    entrypoint: structure_template
+    input_schema:
+      type: object
+      properties:
+        header_size:
+          type: integer
+          minimum: 0
+          default: 8
+        has_crc32:
+          type: boolean
+          default: true
+    output_schema:
+      type: object
+      required: [parsed_samples, all_valid, fields, parser_stub]
+      properties:
+        parsed_samples: {type: array}
+        all_valid: {type: boolean}
+        fields: {type: array}
+        parser_stub: {type: string}
+
+  - name: mutation_test
+    description: "Mutate a byte offset in a copy of the sample and test whether structure/checksum validation detects it."
+    risk_level: safe
+    timeout_seconds: 15
+    entrypoint: mutation_test
+    input_schema:
+      type: object
+      properties:
+        offset:
+          type: integer
+          minimum: 0
+          default: 0
+        xor_mask:
+          type: integer
+          minimum: 1
+          maximum: 255
+          default: 255
+    output_schema:
+      type: object
+      required: [offset, original_byte, mutated_byte, crc_changed]
+      properties:
+        offset: {type: integer}
+        original_byte: {type: integer}
+        mutated_byte: {type: integer}
+        crc_changed: {type: boolean}
