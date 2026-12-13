@@ -128,3 +128,69 @@ async def export_events_jsonl(db: AsyncSession, investigation_id: str) -> str:
             )
         )
     return "\n".join(lines)
+
+
+async def replay_investigation_from_events(
+    db: AsyncSession,
+    investigation_id: str,
+    up_to_seq: int | None = None,
+) -> dict:
+    """Reconstruct investigation state step by step from the event log alone (FR-61, AT-05)."""
+    stmt = (
+        select(Event)
+        .where(Event.investigation_id == investigation_id)
+        .order_by(Event.seq.asc())
+    )
+    if up_to_seq is not None:
+        stmt = stmt.where(Event.seq <= up_to_seq)
+    events = list((await db.execute(stmt)).scalars().all())
+
+    state: dict = {
+        "investigation_id": investigation_id,
+        "status": "draft",
+        "nodes": {},
+        "findings": {},
+        "probe_runs": [],
+        "artifacts": [],
+        "events_applied": 0,
+    }
+    for ev in events:
+        p = ev.payload or {}
+        if ev.type == "investigation_started":
+            state["status"] = "running"
+        elif ev.type == "investigation_paused":
+            state["status"] = "paused"
+        elif ev.type == "investigation_resumed":
+            state["status"] = "running"
+        elif ev.type == "investigation_stopped":
+            state["status"] = "stopped"
+        elif ev.type == "investigation_completed":
+            state["status"] = "completed"
+        elif ev.type == "artifact_uploaded":
+            state["artifacts"].append({"id": p.get("artifact_id"), "filename": p.get("filename"), "sha256": p.get("sha256")})
+        elif ev.type == "node_created":
+            nid = p.get("node_id")
+            if nid:
+                state["nodes"][nid] = {
+                    "id": nid,
+                    "type": p.get("type"),
+                    "title": p.get("title", ""),
+                    "status": p.get("status", "active"),
+                }
+        elif ev.type == "probe_executed":
+            state["probe_runs"].append({"id": p.get("probe_run_id"), "exit_code": p.get("exit_code")})
+        elif ev.type == "finding_recorded":
+            fid = p.get("finding_id")
+            if fid:
+                state["findings"][fid] = {"id": fid, "confidence": p.get("confidence"), "verdict": "none"}
+        elif ev.type == "finding_verdict":
+            fid = p.get("finding_id")
+            if fid in state["findings"]:
+                state["findings"][fid]["verdict"] = p.get("verdict")
+        elif ev.type == "stuck_event":
+            state["status"] = "waiting"
+        elif ev.type == "checkpoint_answered":
+            state["status"] = "stopped" if p.get("action") == "stop" else "running"
+        state["events_applied"] += 1
+
+    return state

@@ -21,7 +21,7 @@ from app.api.schemas import (
     RegisterRequest,
     VerdictRequest,
 )
-from app.db.audit import append_event, export_events_jsonl, verify_hash_chain
+from app.db.audit import append_event, export_events_jsonl, replay_investigation_from_events, verify_hash_chain
 from app.db.models import (
     Artifact,
     Branch,
@@ -483,20 +483,42 @@ async def prune_branch(
         raise HTTPException(status_code=404, detail="Investigation not found")
     require_investigation_access(inv, user, write=True)
 
+    # Prune ONLY the chosen subtree (node_id and its descendants)
+    all_branch_nodes = list(
+        (await db.execute(select(Node).where(Node.investigation_id == node.investigation_id, Node.branch_id == node.branch_id))).scalars().all()
+    )
+    children_map: dict[str, list[str]] = {}
+    by_id = {n.id: n for n in all_branch_nodes}
+    for n in all_branch_nodes:
+        for pid in n.parent_ids or []:
+            children_map.setdefault(pid, []).append(n.id)
+
+    pruned_ids: list[str] = []
+    queue = [node.id]
+    while queue:
+        cur = queue.pop(0)
+        if cur in pruned_ids:
+            continue
+        pruned_ids.append(cur)
+        if cur in by_id:
+            by_id[cur].status = "pruned"
+        queue.extend(children_map.get(cur, []))
+
     branch = await db.get(Branch, node.branch_id)
-    if branch:
+    remaining_active = [n for n in all_branch_nodes if n.id not in pruned_ids and n.status != "pruned"]
+    if branch and not remaining_active:
         branch.active = False
         branch.pruned_reason = req.reason
-    node.status = "pruned"
+
     await append_event(
         db,
         node.investigation_id,
         user.email,
         "branch_pruned",
-        {"node_id": node_id, "branch_id": node.branch_id, "reason": req.reason},
+        {"node_id": node_id, "pruned_node_ids": pruned_ids, "branch_id": node.branch_id, "reason": req.reason},
     )
     await db.commit()
-    return {"pruned": True, "branch_id": node.branch_id, "reason": req.reason}
+    return {"pruned": True, "pruned_node_ids": pruned_ids, "branch_id": node.branch_id, "reason": req.reason}
 
 
 @router.post("/nodes/{node_id}/fork")
@@ -722,8 +744,24 @@ async def why_node(
     parents = []
     for pid in node.parent_ids or []:
         p = await db.get(Node, pid)
-        if p:
-            parents.append({"id": p.id, "type": p.type, "title": p.title, "body": p.body})
+        if p and p.created_at <= node.created_at:
+            parents.append({"id": p.id, "type": p.type, "title": p.title, "body": p.body, "created_at": p.created_at.isoformat()})
+
+    # Include all prior evidence (result/observation/comment nodes) available at that moment
+    prior_res = await db.execute(
+        select(Node)
+        .where(
+            Node.investigation_id == node.investigation_id,
+            Node.created_at <= node.created_at,
+            Node.id != node.id,
+            Node.type.in_(["observation", "result", "comment"]),
+        )
+        .order_by(Node.created_at.asc())
+    )
+    available_evidence = [
+        {"id": e.id, "type": e.type, "title": e.title, "created_at": e.created_at.isoformat()}
+        for e in prior_res.scalars().all()
+    ]
     return {
         "node_id": node.id,
         "type": node.type,
@@ -731,6 +769,7 @@ async def why_node(
         "reasoning": node.body,
         "metadata": node.metadata_json,
         "parent_evidence": parents,
+        "available_evidence_at_moment": available_evidence,
     }
 
 
@@ -869,6 +908,20 @@ async def verify_events(
         raise HTTPException(status_code=404, detail="Investigation not found")
     require_investigation_access(inv, user, write=False)
     return await verify_hash_chain(db, investigation_id)
+
+
+@router.get("/investigations/{investigation_id}/replay")
+async def replay_investigation(
+    investigation_id: str,
+    up_to_seq: int | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    inv = await db.get(Investigation, investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    require_investigation_access(inv, user, write=False)
+    return await replay_investigation_from_events(db, investigation_id, up_to_seq=up_to_seq)
 
 
 @router.websocket("/investigations/{investigation_id}/stream")

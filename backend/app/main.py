@@ -1,10 +1,12 @@
 from contextlib import asynccontextmanager
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router
 from app.config import DEFAULT_JWT_SECRET, settings
 from app.db.session import init_db
+from app.engine.agent import resume_running_investigations
 
 
 def validate_startup_security() -> None:
@@ -17,6 +19,8 @@ def validate_startup_security() -> None:
 async def lifespan(app: FastAPI):
     validate_startup_security()
     await init_db()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        await resume_running_investigations()
     yield
 
 

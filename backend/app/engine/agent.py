@@ -79,6 +79,46 @@ async def _emit(investigation_id: str, event_type: str, data: dict[str, Any]) ->
     )
 
 
+async def resume_running_investigations() -> int:
+    """Resume any investigations left in 'running' status after a server restart (NFR-05, AT-08)."""
+    async with async_session_factory() as db:
+        res = await db.execute(select(Investigation).where(Investigation.status == "running"))
+        running_invs = list(res.scalars().all())
+        for inv in running_invs:
+            await runner.start(inv.id)
+        return len(running_invs)
+
+
+async def _collect_branch_with_ancestors(db: AsyncSession, investigation_id: str, branch: Branch) -> list[Node]:
+    """Collect nodes on the active branch plus ancestor lineage up to forked_from_node (Phase 4)."""
+    all_res = await db.execute(
+        select(Node).where(Node.investigation_id == investigation_id).order_by(Node.created_at.asc())
+    )
+    all_nodes = list(all_res.scalars().all())
+    by_id = {n.id: n for n in all_nodes}
+
+    # Walk ancestor chain from branch.forked_from_node
+    ancestor_ids: set[str] = set()
+    queue = [branch.forked_from_node] if branch.forked_from_node else []
+    while queue:
+        cur_id = queue.pop(0)
+        if cur_id in ancestor_ids or cur_id not in by_id:
+            continue
+        ancestor_ids.add(cur_id)
+        for pid in by_id[cur_id].parent_ids or []:
+            queue.append(pid)
+
+    return [
+        n
+        for n in all_nodes
+        if (n.branch_id == branch.id or n.id in ancestor_ids) and n.status != "pruned"
+    ]
+    await ws_manager.broadcast(
+        investigation_id,
+        {"type": event_type, "investigation_id": investigation_id, "data": data},
+    )
+
+
 def summarize_state_of_knowledge(branch_nodes: list[Node], findings: list[Finding]) -> str:
     """Summarize older context into a compact running state of knowledge (FR-14)."""
     if len(branch_nodes) <= 8:
@@ -163,11 +203,8 @@ async def run_single_step(
         await _emit(inv.id, "status_changed", {"status": "stopped", "reason": "budget_exhausted"})
         return False
 
-    n_res = await db.execute(
-        select(Node).where(Node.investigation_id == inv.id, Node.branch_id == branch.id).order_by(Node.created_at.asc())
-    )
-    branch_nodes = list(n_res.scalars().all())
-    if any(n.status == "waiting_for_human" for n in branch_nodes):
+    branch_nodes = await _collect_branch_with_ancestors(db, inv.id, branch)
+    if any(n.status == "waiting_for_human" for n in branch_nodes if n.branch_id == branch.id):
         inv.status = "waiting"
         return False
 
@@ -259,7 +296,13 @@ async def run_single_step(
     await db.flush()
     if last_node_id:
         db.add(Edge(investigation_id=inv.id, from_node=last_node_id, to_node=hyp_node.id, relation="derived_from"))
-    await append_event(db, inv.id, "agent", "node_created", {"node_id": hyp_node.id, "type": "hypothesis"})
+    await append_event(
+        db,
+        inv.id,
+        "agent",
+        "node_created",
+        {"node_id": hyp_node.id, "type": "hypothesis", "title": hyp_node.title, "status": hyp_node.status},
+    )
     await _emit(inv.id, "node_created", {"id": hyp_node.id, "type": "hypothesis", "title": hyp_node.title})
 
     # Complete ONLY if explicitly satisfied AND supported by confirmed findings/probes
