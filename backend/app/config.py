@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     llm_provider: str = "mock"  # claude | mock
     anthropic_api_key: str = ""
-    claude_model: str = "claude-sonnet-4-20250514"
+    claude_model: str = "claude-sonnet-5-5"
 
     jwt_secret: str = DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"

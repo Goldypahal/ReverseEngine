@@ -677,9 +677,31 @@ async def set_finding_verdict(
     node = await db.get(Node, f.node_id)
     if node:
         node.status = "confirmed" if req.verdict == "confirmed" else "refuted"
-    await append_event(db, f.investigation_id, user.email, "finding_verdict", {"finding_id": finding_id, "verdict": req.verdict})
+
+    # FR-46: Update dependent findings sharing evidence or parent lineage
+    other_findings = list(
+        (await db.execute(select(Finding).where(Finding.investigation_id == f.investigation_id, Finding.id != f.id))).scalars().all()
+    )
+    shared_ev = set(f.evidence_for or [])
+    updated_dependents = []
+    for dep in other_findings:
+        if shared_ev and shared_ev.intersection(dep.evidence_for or []):
+            if req.verdict == "rejected":
+                dep.confidence = round(min(dep.confidence, 0.5), 3)
+                dep.evidence_against = list(set((dep.evidence_against or []) + [f.node_id]))
+            elif req.verdict == "confirmed":
+                dep.confidence = round(min(1.0, dep.confidence + 0.05), 3)
+            updated_dependents.append(dep.id)
+
+    await append_event(
+        db,
+        f.investigation_id,
+        user.email,
+        "finding_verdict",
+        {"finding_id": finding_id, "verdict": req.verdict, "updated_dependents": updated_dependents},
+    )
     await db.commit()
-    return {"id": f.id, "human_verdict": f.human_verdict}
+    return {"id": f.id, "human_verdict": f.human_verdict, "updated_dependents": updated_dependents}
 
 
 @router.get("/nodes/{node_id}/why")

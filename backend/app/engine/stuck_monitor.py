@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import settings
@@ -9,7 +9,9 @@ class StuckCheckResult:
     is_stuck: bool
     trigger: str | None = None
     summary: str = ""
-    questions: list[str] | None = None
+    what_was_tried: list[str] = field(default_factory=list)
+    what_is_believed: list[str] = field(default_factory=list)
+    questions: list[str] = field(default_factory=list)
 
 
 def evaluate_stuck_triggers(
@@ -21,7 +23,10 @@ def evaluate_stuck_triggers(
     elapsed_seconds: float,
     findings: list[dict[str, Any]],
 ) -> StuckCheckResult:
-    """Evaluate FR-50 stuck detection rules."""
+    """Evaluate FR-50 stuck detection rules and produce FR-51 checkpoint details."""
+    tried = [f"{r.get('probe')} (exit={r.get('exit_code')})" for r in probe_runs[-5:]]
+    believed = [f.get("statement", "") for f in findings[-3:]] or hypotheses[-2:]
+
     # 1. Same probe fails 3 times in a row
     if len(probe_runs) >= settings.stuck_probe_repeat_failures:
         tail = probe_runs[-settings.stuck_probe_repeat_failures :]
@@ -31,6 +36,8 @@ def evaluate_stuck_triggers(
                 is_stuck=True,
                 trigger="repeated_probe_failure",
                 summary=f"Probe '{probe_name}' failed {settings.stuck_probe_repeat_failures} times in a row.",
+                what_was_tried=tried,
+                what_is_believed=believed,
                 questions=[
                     f"Should I try a different probe instead of '{probe_name}'?",
                     "Are the target inputs or parameters formatted as expected?",
@@ -47,6 +54,8 @@ def evaluate_stuck_triggers(
                 is_stuck=True,
                 trigger="flat_confidence",
                 summary=f"Mean confidence has not risen over the last {n_steps} steps ({curr_mean:.2f} vs {prev_mean:.2f}).",
+                what_was_tried=tried,
+                what_is_believed=believed,
                 questions=[
                     "Can you provide a hint about the structure or expected behavior?",
                     "Should I fork from an earlier node or prune the current branch?",
@@ -59,6 +68,8 @@ def evaluate_stuck_triggers(
             is_stuck=True,
             trigger="repeated_hypothesis",
             summary=f"The same hypothesis repeated: '{hypotheses[-1][:120]}'.",
+            what_was_tried=tried,
+            what_is_believed=believed,
             questions=[
                 "What alternative hypothesis should I test next?",
                 "Should I stop exploring this line of inquiry?",
@@ -75,6 +86,8 @@ def evaluate_stuck_triggers(
             is_stuck=True,
             trigger="budget_80_percent_cost",
             summary=f"LLM cost reached ${spent_cost_usd:.4f} (>= {int(ratio*100)}% of ${max_cost:.2f} budget).",
+            what_was_tried=tried,
+            what_is_believed=believed,
             questions=["Continue with remaining budget, increase budget, or stop here?"],
         )
     if max_runs > 0 and len(probe_runs) >= int(max_runs * ratio) and len(probe_runs) < max_runs:
@@ -82,6 +95,8 @@ def evaluate_stuck_triggers(
             is_stuck=True,
             trigger="budget_80_percent_runs",
             summary=f"Probe runs reached {len(probe_runs)} (>= {int(ratio*100)}% of {max_runs} max runs).",
+            what_was_tried=tried,
+            what_is_believed=believed,
             questions=["Continue with remaining probe runs or wrap up the living spec?"],
         )
     if max_time > 0 and elapsed_seconds >= max_time * ratio and elapsed_seconds < max_time:
@@ -89,6 +104,8 @@ def evaluate_stuck_triggers(
             is_stuck=True,
             trigger="budget_80_percent_time",
             summary=f"Elapsed wall-clock time reached {int(elapsed_seconds)}s (>= {int(ratio*100)}% of {int(max_time)}s).",
+            what_was_tried=tried,
+            what_is_believed=believed,
             questions=["Continue or stop investigation?"],
         )
 
@@ -99,6 +116,8 @@ def evaluate_stuck_triggers(
                 is_stuck=True,
                 trigger="contradicting_evidence",
                 summary=f"Finding '{f.get('statement', '')[:100]}' has contradicting evidence.",
+                what_was_tried=tried,
+                what_is_believed=believed,
                 questions=[
                     "Should this finding be marked rejected or refined?",
                     "Which evidence source should take precedence?",
