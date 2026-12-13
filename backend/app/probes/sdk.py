@@ -127,6 +127,36 @@ def check_scope_hosts(params: dict[str, Any], scope_hosts: list[str]) -> str | N
     return None
 
 
+def build_container_command(
+    kit_name: str,
+    probe: ProbeDefinition,
+    artifact_paths: list[str],
+    seccomp_profile: Path | None = None,
+) -> list[str]:
+    """Build hardened container invocation per FR-27 and NFR-08."""
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-i",
+        "--read-only",
+        "--user",
+        "1000:1000",
+        "--cpus=1.0",
+        "--memory=512m",
+        "--pids-limit=64",
+    ]
+    if probe.risk_level != "network":
+        cmd.extend(["--network=none"])
+    profile = seccomp_profile or (Path(settings.kits_dir) / "seccomp-probe.json")
+    if profile.exists():
+        cmd.extend(["--security-opt", f"seccomp={profile.resolve()}"])
+    for idx, p in enumerate(artifact_paths):
+        cmd.extend(["-v", f"{Path(p).resolve()}:/target/sample_{idx}:ro"])
+    cmd.append(f"reversescope-kit-{kit_name}:{probe.name}")
+    return cmd
+
+
 def execute_probe(
     registry: KitRegistry,
     full_name: str,
@@ -141,7 +171,8 @@ def execute_probe(
     # Never allow model parameters to override investigation rate limit (SR-05)
     safe_params = dict(params)
     safe_params.pop("rate_limit_rps", None)
-    cmd = f"sandbox-run {kit.manifest.name}:{probe.name} --params '{json.dumps(safe_params)}'"
+    container_cmd = build_container_command(kit.manifest.name, probe, artifact_paths)
+    cmd = " ".join(container_cmd) + f" --params '{json.dumps(safe_params)}'"
 
     # Validate input schema
     try:

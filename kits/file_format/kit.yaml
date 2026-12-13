@@ -106,13 +106,35 @@ probes:
         prefix_hex: {type: string}
 
   - name: structure_template
-    description: "Parse header, length-prefixed records, and optional trailing CRC32 across all sample files and generate a Python parser stub."
+    description: "Define and test a binary structure template (endianness, fields, length widths, checksum type/seed/range) against all sample files and generate + execute a Python parser stub."
     risk_level: safe
     timeout_seconds: 20
     entrypoint: structure_template
     input_schema:
       type: object
       properties:
+        endianness:
+          type: string
+          enum: [big, little]
+          default: big
+        fields:
+          type: array
+          items:
+            type: object
+            required: [name, type]
+            properties:
+              name: {type: string}
+              type: {type: string, enum: [char, bytes, uint8, uint16, uint32, length_prefixed_records]}
+              size: {type: integer}
+              length_width: {type: integer, enum: [1, 2, 4]}
+              count_field: {type: string}
+        checksum:
+          type: object
+          properties:
+            type: {type: string, enum: [none, crc32, adler32], default: crc32}
+            seed: {type: integer, default: 0}
+            range_start: {type: integer, default: 0}
+            range_end: {type: integer, default: -4}
         header_size:
           type: integer
           minimum: 0

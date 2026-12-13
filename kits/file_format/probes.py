@@ -89,89 +89,132 @@ def diff_samples(params: dict[str, Any], artifact_paths: list[str]) -> dict[str,
     }
 
 
+def _build_parser_stub(endianness: str, fields: list[dict[str, Any]], checksum: dict[str, Any]) -> str:
+    ep = ">" if endianness == "big" else "<"
+    lines = [
+        "import struct, zlib",
+        "",
+        "def parse_format(data: bytes) -> dict:",
+        "    pos = 0",
+        "    out = {}",
+    ]
+    cs_type = checksum.get("type", "none")
+    cs_seed = int(checksum.get("seed", 0))
+    cs_start = int(checksum.get("range_start", 0))
+    cs_end = int(checksum.get("range_end", -4))
+
+    if cs_type != "none":
+        lines.append(f"    end_idx = len(data) + ({cs_end}) if {cs_end} < 0 else {cs_end}")
+        if cs_type == "crc32":
+            lines.append(f"    expected_cs = struct.unpack('{ep}I', data[end_idx:end_idx+4])[0]")
+            lines.append(f"    actual_cs = zlib.crc32(data[{cs_start}:end_idx], {cs_seed}) & 0xFFFFFFFF")
+        else:
+            lines.append(f"    expected_cs = struct.unpack('{ep}I', data[end_idx:end_idx+4])[0]")
+            lines.append(f"    actual_cs = zlib.adler32(data[{cs_start}:end_idx], {cs_seed}) & 0xFFFFFFFF")
+        lines.append("    if actual_cs != expected_cs:")
+        lines.append("        raise ValueError(f'Checksum mismatch: {actual_cs:#x} != {expected_cs:#x}')")
+        lines.append("    body_end = end_idx")
+    else:
+        lines.append("    body_end = len(data)")
+
+    for fld in fields:
+        name = fld["name"]
+        ftype = fld["type"]
+        if ftype == "char":
+            sz = int(fld.get("size", 4))
+            lines.append(f"    out['{name}'] = data[pos:pos+{sz}].decode('ascii', errors='replace')")
+            lines.append(f"    pos += {sz}")
+        elif ftype == "bytes":
+            sz = int(fld.get("size", 4))
+            lines.append(f"    out['{name}'] = data[pos:pos+{sz}].hex()")
+            lines.append(f"    pos += {sz}")
+        elif ftype == "uint8":
+            lines.append(f"    out['{name}'] = data[pos]")
+            lines.append("    pos += 1")
+        elif ftype == "uint16":
+            lines.append(f"    out['{name}'] = struct.unpack('{ep}H', data[pos:pos+2])[0]")
+            lines.append("    pos += 2")
+        elif ftype == "uint32":
+            lines.append(f"    out['{name}'] = struct.unpack('{ep}I', data[pos:pos+4])[0]")
+            lines.append("    pos += 4")
+        elif ftype == "length_prefixed_records":
+            lw = int(fld.get("length_width", 2))
+            fmt = {1: "B", 2: "H", 4: "I"}[lw]
+            cf = fld.get("count_field")
+            lines.append(f"    records = []")
+            if cf:
+                lines.append(f"    for _ in range(out.get('{cf}', 0)):")
+            else:
+                lines.append("    while pos < body_end:")
+            lines.append(f"        rec_len = struct.unpack('{ep}{fmt}', data[pos:pos+{lw}])[0]")
+            lines.append(f"        pos += {lw}")
+            lines.append("        if pos + rec_len > body_end: raise ValueError('Record exceeds bounds')")
+            lines.append("        records.append(data[pos:pos+rec_len].decode('utf-8', errors='replace'))")
+            lines.append("        pos += rec_len")
+            lines.append(f"    out['{name}'] = records")
+
+    lines.append("    if pos != body_end: raise ValueError(f'Trailing unparsed bytes: {body_end - pos}')")
+    lines.append("    return out")
+    return "\n".join(lines) + "\n"
+
+
 def structure_template(params: dict[str, Any], artifact_paths: list[str]) -> dict[str, Any]:
     if not artifact_paths:
         raise ValueError("No target artifacts provided")
-    header_size = params.get("header_size", 8)
-    has_crc32 = params.get("has_crc32", True)
+    endianness = params.get("endianness", "big")
+    fields_spec = params.get("fields")
+    if not fields_spec:
+        fields_spec = [
+            {"name": "magic", "type": "char", "size": 4},
+            {"name": "version", "type": "uint16"},
+            {"name": "record_count", "type": "uint16"},
+            {"name": "records", "type": "length_prefixed_records", "length_width": 2, "count_field": "record_count"},
+        ]
+    checksum_spec = params.get("checksum")
+    if not checksum_spec:
+        checksum_spec = {"type": "crc32" if params.get("has_crc32", True) else "none", "seed": 0, "range_start": 0, "range_end": -4}
+
+    parser_stub = _build_parser_stub(endianness, fields_spec, checksum_spec)
+    ns: dict[str, Any] = {}
+    exec(compile(parser_stub, "<generated_parser>", "exec"), ns)
+    parse_fn = ns["parse_format"]
 
     parsed_samples = []
     all_valid = True
-
     for p in artifact_paths:
         data = Path(p).read_bytes()
-        crc_ok = True
-        body_end = len(data)
-        if has_crc32 and len(data) >= header_size + 4:
-            expected_crc = struct.unpack(">I", data[-4:])[0]
-            actual_crc = zlib.crc32(data[:-4]) & 0xFFFFFFFF
-            crc_ok = expected_crc == actual_crc
-            body_end = len(data) - 4
-
-        header = data[:header_size]
-        magic = header[:4].decode("ascii", errors="replace") if len(header) >= 4 else ""
-        version = struct.unpack(">H", header[4:6])[0] if len(header) >= 6 else 0
-        record_count = struct.unpack(">H", header[6:8])[0] if len(header) >= 8 else 0
-
-        pos = header_size
-        records = []
-        valid_records = True
-        while pos + 2 <= body_end and len(records) < max(record_count, 1000):
-            rec_len = struct.unpack(">H", data[pos : pos + 2])[0]
-            pos += 2
-            if pos + rec_len > body_end:
-                valid_records = False
-                break
-            payload = data[pos : pos + rec_len]
-            pos += rec_len
-            records.append({"length": rec_len, "preview": payload[:32].decode("utf-8", errors="replace")})
-
-        sample_valid = crc_ok and valid_records and (pos == body_end)
-        if not sample_valid:
+        try:
+            parsed = parse_fn(data)
+            parsed_samples.append({"file": Path(p).name, "size": len(data), "valid": True, "parsed": parsed})
+        except Exception as exc:
             all_valid = False
-        parsed_samples.append(
+            parsed_samples.append({"file": Path(p).name, "size": len(data), "valid": False, "error": str(exc)})
+
+    field_table = []
+    offset_cursor = 0
+    for fld in fields_spec:
+        ftype = fld["type"]
+        sz_map = {"uint8": 1, "uint16": 2, "uint32": 4}
+        sz: Any = fld.get("size", sz_map.get(ftype, "variable"))
+        field_table.append(
             {
-                "file": Path(p).name,
-                "size": len(data),
-                "magic": magic,
-                "version": version,
-                "record_count": len(records),
-                "crc_ok": crc_ok,
-                "valid": sample_valid,
+                "name": fld["name"],
+                "offset": f"0x{offset_cursor:02x}" if isinstance(offset_cursor, int) else "variable",
+                "size": sz,
+                "type": f"{ftype} ({endianness})" if ftype in ("uint16", "uint32", "length_prefixed_records") else ftype,
             }
         )
+        if isinstance(sz, int) and isinstance(offset_cursor, int):
+            offset_cursor += sz
+        else:
+            offset_cursor = "variable"
+    if checksum_spec.get("type", "none") != "none":
+        field_table.append({"name": checksum_spec["type"], "offset": "EOF-4", "size": 4, "type": f"uint32_{endianness[0]}e"})
 
-    fields = [
-        {"name": "magic", "offset": "0x00", "size": 4, "type": "char[4]"},
-        {"name": "version", "offset": "0x04", "size": 2, "type": "uint16_be"},
-        {"name": "record_count", "offset": "0x06", "size": 2, "type": "uint16_be"},
-        {"name": "records", "offset": f"0x{header_size:02x}", "size": "variable", "type": "length_prefixed_record[]"},
-    ]
-    if has_crc32:
-        fields.append({"name": "crc32", "offset": "EOF-4", "size": 4, "type": "uint32_be"})
-
-    parser_stub = '''import struct, zlib
-
-def parse_format(data: bytes) -> dict:
-    magic = data[0:4].decode("ascii", errors="replace")
-    version, record_count = struct.unpack(">HH", data[4:8])
-    body_end = len(data) - 4
-    expected_crc = struct.unpack(">I", data[body_end:])[0]
-    if (zlib.crc32(data[:body_end]) & 0xFFFFFFFF) != expected_crc:
-        raise ValueError("CRC32 mismatch")
-    pos = 8
-    records = []
-    for _ in range(record_count):
-        (rec_len,) = struct.unpack(">H", data[pos:pos+2])
-        pos += 2
-        records.append(data[pos:pos+rec_len])
-        pos += rec_len
-    return {"magic": magic, "version": version, "records": records}
-'''
     return {
         "parsed_samples": parsed_samples,
         "all_valid": all_valid,
-        "fields": fields,
+        "fields": field_table,
         "parser_stub": parser_stub,
     }
 

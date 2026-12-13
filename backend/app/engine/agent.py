@@ -349,8 +349,14 @@ async def run_single_step(
         await _emit(inv.id, "prompt_injection_flagged", {"node_id": probe_node.id, "patterns": injection_hits})
 
     stdout_uri = None
+    stderr_uri = None
+    output_artifacts: list[str] = []
     if exec_res.stdout:
         stdout_uri, _, _ = store_artifact_bytes(inv.id, f"{probe_node.id}_stdout.json", exec_res.stdout.encode("utf-8"))
+        output_artifacts.append(stdout_uri)
+    if exec_res.stderr:
+        stderr_uri, _, _ = store_artifact_bytes(inv.id, f"{probe_node.id}_stderr.txt", exec_res.stderr.encode("utf-8"))
+        output_artifacts.append(stderr_uri)
 
     pr = ProbeRun(
         investigation_id=inv.id,
@@ -362,6 +368,8 @@ async def run_single_step(
         command=exec_res.command,
         exit_code=exec_res.exit_code,
         stdout_uri=stdout_uri,
+        stderr_uri=stderr_uri,
+        output_artifacts=output_artifacts,
         duration_ms=exec_res.duration_ms,
         approved_by="auto",
     )

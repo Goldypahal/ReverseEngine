@@ -5,10 +5,30 @@ target_types:
   - web_api
 probes:
   - name: har_import
-    description: "Parse a HAR JSON capture into normalized HTTP request/response entries."
+    description: "Parse a HAR or mitmproxy JSON capture into normalized HTTP request/response entries."
     risk_level: safe
     timeout_seconds: 20
     entrypoint: har_import
+    input_schema:
+      type: object
+      properties:
+        artifact_index:
+          type: integer
+          minimum: 0
+          default: 0
+    output_schema:
+      type: object
+      required: [entry_count, hosts, endpoints]
+      properties:
+        entry_count: {type: integer}
+        hosts: {type: array}
+        endpoints: {type: array}
+
+  - name: mitmproxy_import
+    description: "Import a mitmproxy flow JSON/NDJSON export into normalized HTTP entries."
+    risk_level: safe
+    timeout_seconds: 20
+    entrypoint: mitmproxy_import
     input_schema:
       type: object
       properties:
