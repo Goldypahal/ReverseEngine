@@ -15,6 +15,7 @@ MODEL_PRICING_USD_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-3-7-sonnet-latest": (3.0, 15.0),
     "claude-3-5-haiku-latest": (0.8, 4.0),
     "claude-opus-4-20250514": (15.0, 75.0),
+    "nvidia/nemotron-3-ultra-550b-a55b": (1.0, 3.0),
     "mock-re-1": (0.0, 0.0),
 }
 
@@ -112,6 +113,94 @@ class ClaudeAdapter(LLMAdapter):
                 if attempt < 4:
                     await asyncio.sleep(0.5 * (2**attempt))
         raise RuntimeError(f"Claude API failed after 5 attempts: {last_err}")
+
+
+class NvidiaAdapter(LLMAdapter):
+    """NVIDIA NIM OpenAI-compatible adapter (Nemotron 3 Ultra) with tool use and retry backoff (FR-17, NFR-07)."""
+
+    def __init__(self, api_key: str | None = None, model: str | None = None, base_url: str | None = None):
+        self.api_key = api_key or settings.nvidia_api_key
+        if not self.api_key:
+            raise RuntimeError("NVIDIA_API_KEY is required when using NvidiaAdapter")
+        self.model = model or settings.nvidia_model
+        self.base_url = (base_url or settings.nvidia_base_url).rstrip("/")
+
+    async def send(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system_prompt: str = "",
+    ) -> LLMResponse:
+        import httpx
+
+        oai_messages: list[dict[str, Any]] = []
+        if system_prompt:
+            oai_messages.append({"role": "system", "content": system_prompt})
+        for m in messages:
+            content = m.get("content", "")
+            oai_messages.append({"role": m.get("role", "user"), "content": content if isinstance(content, str) else json.dumps(content)})
+
+        oai_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                },
+            }
+            for t in tools
+        ]
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": oai_messages,
+            "max_tokens": 2048,
+            "temperature": 0.2,
+        }
+        if oai_tools:
+            payload["tools"] = oai_tools
+            payload["tool_choice"] = "auto"
+
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        last_err: Exception | None = None
+        for attempt in range(5):
+            start = time.perf_counter()
+            try:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                latency_ms = int((time.perf_counter() - start) * 1000)
+                choice = data["choices"][0]["message"]
+                text = choice.get("content") or ""
+                tool_calls: list[ToolCall] = []
+                for tc in choice.get("tool_calls") or []:
+                    fn = tc.get("function", {})
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        parsed_args = {}
+                    tool_calls.append(ToolCall(id=tc.get("id", "nv_tc"), name=fn.get("name", ""), input=parsed_args))
+                usage = data.get("usage") or {}
+                in_tok = int(usage.get("prompt_tokens", 0))
+                out_tok = int(usage.get("completion_tokens", 0))
+                return LLMResponse(
+                    text=text,
+                    tool_calls=tool_calls,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cost_usd=estimate_cost_usd(self.model, in_tok, out_tok),
+                    latency_ms=latency_ms,
+                    provider="nvidia",
+                    model=self.model,
+                )
+            except Exception as exc:
+                last_err = exc
+                if attempt < 4:
+                    await asyncio.sleep(0.5 * (2**attempt))
+        raise RuntimeError(f"NVIDIA NIM API failed after 5 attempts: {last_err}")
 
 
 class MockLLMAdapter(LLMAdapter):
@@ -262,12 +351,16 @@ class MockLLMAdapter(LLMAdapter):
 
 
 def get_llm_adapter(provider: str | None = None) -> LLMAdapter:
-    """Return configured LLM adapter. Never silently falls back from claude to mock."""
+    """Return configured LLM adapter. Never silently falls back to mock."""
     prov = (provider or settings.llm_provider).lower()
     if prov == "claude":
         if not settings.anthropic_api_key:
             raise RuntimeError("LLM_PROVIDER=claude requires ANTHROPIC_API_KEY; refusing silent fallback")
         return ClaudeAdapter()
+    if prov == "nvidia":
+        if not settings.nvidia_api_key:
+            raise RuntimeError("LLM_PROVIDER=nvidia requires NVIDIA_API_KEY; refusing silent fallback")
+        return NvidiaAdapter()
     if prov == "mock":
         return MockLLMAdapter()
     raise RuntimeError(f"Unsupported LLM_PROVIDER: {prov}")

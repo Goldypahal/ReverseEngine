@@ -109,6 +109,8 @@ async def test_turn_without_probe_does_not_complete():
         async with async_session_factory() as db:
             await run_single_step(db, inv_id, KitRegistry(), _NoProbeAdapter())
             await db.commit()
+            await run_single_step(db, inv_id, KitRegistry(), _NoProbeAdapter())
+            await db.commit()
         g = await client.get(f"/investigations/{inv_id}/graph", headers=h)
         assert g.json()["investigation_status"] == "waiting"
 

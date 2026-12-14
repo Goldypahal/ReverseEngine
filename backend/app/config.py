@@ -13,9 +13,12 @@ class Settings(BaseSettings):
     artifact_dir: Path = Path("./data/artifacts")
     kits_dir: Path = Path("../kits")
 
-    llm_provider: str = "mock"  # claude | mock
+    llm_provider: str = "mock"  # claude | nvidia | mock
     anthropic_api_key: str = ""
     claude_model: str = "claude-sonnet-5-5"
+    nvidia_api_key: str = ""
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
 
     jwt_secret: str = DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
