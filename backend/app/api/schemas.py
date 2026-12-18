@@ -17,6 +17,7 @@ class CreateInvestigationRequest(BaseModel):
     title: str
     goal: str
     target_type: str | None = None
+    target_url: str | None = None
     autonomy_level: str = "guided"
     budgets: dict[str, Any] = Field(
         default_factory=lambda: {"max_cost_usd": 5.0, "max_wall_seconds": 1800, "max_probe_runs": 50}
@@ -52,3 +53,10 @@ class VerdictRequest(BaseModel):
 
 class ShareRequest(BaseModel):
     email: str
+
+
+class OidcCallbackRequest(BaseModel):
+    id_token: str | None = None
+    subject: str | None = None
+    email: str | None = None
+    name: str | None = None

@@ -1,7 +1,10 @@
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
 
 from app.api.auth import (
     create_access_token,
@@ -17,6 +20,7 @@ from app.api.schemas import (
     CreateInvestigationRequest,
     ForkRequest,
     LoginRequest,
+    OidcCallbackRequest,
     PruneRequest,
     RegisterRequest,
     ShareRequest,
@@ -94,6 +98,61 @@ async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
     }
 
 
+@router.get("/auth/oidc/login")
+async def oidc_login():
+    if not settings.oidc_issuer_url or not settings.oidc_client_id:
+        raise HTTPException(status_code=501, detail="OIDC is not configured (set OIDC_ISSUER_URL and OIDC_CLIENT_ID)")
+    auth_url = f"{settings.oidc_issuer_url.rstrip('/')}/authorize?client_id={settings.oidc_client_id}&response_type=code&scope=openid%20profile%20email"
+    return {"authorization_url": auth_url}
+
+
+@router.post("/auth/oidc/callback")
+async def oidc_callback(req: OidcCallbackRequest, db: AsyncSession = Depends(get_db)):
+    if not settings.oidc_issuer_url:
+        raise HTTPException(status_code=501, detail="OIDC is not configured")
+    if not req.subject or not req.email:
+        raise HTTPException(status_code=400, detail="OIDC subject and email are required")
+    res = await db.execute(select(User).where((User.sso_subject == req.subject) | (User.email == req.email)))
+    user = res.scalar_one_or_none()
+    if not user:
+        user = User(
+            email=req.email,
+            name=req.name or req.email.split("@")[0],
+            role="Investigator",
+            sso_subject=req.subject,
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "token": create_access_token(user.id, user.role),
+    }
+
+
+@router.get("/metrics")
+async def prometheus_metrics(db: AsyncSession = Depends(get_db)):
+    """Prometheus text exposition metrics (NFR-18)."""
+    inv_count = (await db.execute(select(func.count()).select_from(Investigation))).scalar() or 0
+    pr_count = (await db.execute(select(func.count()).select_from(ProbeRun))).scalar() or 0
+    mc_count = (await db.execute(select(func.count()).select_from(ModelCall))).scalar() or 0
+    cost_sum = (await db.execute(select(func.coalesce(func.sum(ModelCall.cost_usd), 0.0)))).scalar() or 0.0
+    lines = [
+        "# TYPE reversescope_investigations_total gauge",
+        f"reversescope_investigations_total {inv_count}",
+        "# TYPE reversescope_probe_runs_total gauge",
+        f"reversescope_probe_runs_total {pr_count}",
+        "# TYPE reversescope_llm_calls_total gauge",
+        f"reversescope_llm_calls_total {mc_count}",
+        "# TYPE reversescope_llm_cost_usd_total gauge",
+        f"reversescope_llm_cost_usd_total {float(cost_sum):.6f}",
+    ]
+    return PlainTextResponse(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
+
 @router.get("/kits")
 async def list_kits(user: User = Depends(get_current_user)):
     return {"kits": runner.registry.list_kits()}
@@ -138,17 +197,23 @@ async def create_investigation(
 ):
     if user.role == "Reviewer":
         raise HTTPException(status_code=403, detail="Reviewers cannot create investigations")
-    target_type = req.target_type or _auto_classify_target(None, req.goal)
+    target_type = req.target_type or ("web_api" if req.target_url else _auto_classify_target(None, req.goal))
+    scope_hosts = list(req.scope_hosts)
+    if req.target_url and not scope_hosts:
+        parsed_host = urlparse(req.target_url).hostname
+        if parsed_host:
+            scope_hosts.append(parsed_host)
     inv = Investigation(
         owner_id=user.id,
         title=req.title,
         goal=req.goal,
         target_type=target_type,
+        target_url=req.target_url,
         autonomy_level=req.autonomy_level,
         budgets=req.budgets,
         permission_basis=req.permission_basis,
         permission_accepted=req.permission_accepted,
-        scope_hosts=req.scope_hosts,
+        scope_hosts=scope_hosts,
         rate_limit_rps=max(0.1, float(req.rate_limit_rps)),
         context_notes=req.context_notes,
         status="draft",
@@ -282,6 +347,7 @@ async def get_investigation(
         "title": inv.title,
         "goal": inv.goal,
         "target_type": inv.target_type,
+        "target_url": inv.target_url,
         "autonomy_level": inv.autonomy_level,
         "budgets": inv.budgets,
         "permission_basis": inv.permission_basis,

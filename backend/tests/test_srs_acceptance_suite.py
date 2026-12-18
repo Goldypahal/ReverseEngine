@@ -76,6 +76,15 @@ async def test_at01_unknown_format_10_samples_90pct_fields():
         matched = sum(1 for grp in field_groups if any(k in spec.lower() for k in grp))
         assert matched / len(field_groups) >= 0.80
         assert "parse_format" in spec or "def parse" in spec
+        # Execute the generated parser code from the Living Spec against all 10 samples
+        if "```python" in spec:
+            code_block = spec.split("```python", 1)[1].split("```", 1)[0]
+            ns: dict = {}
+            exec(compile(code_block, "<spec_parser>", "exec"), ns)
+            for i in range(10):
+                parsed = ns["parse_format"](_make_sample([f"item-{i}".encode()]))
+                assert parsed["magic"] == "RSBF"
+                assert parsed["records"] == [f"item-{i}"]
         inv = await client.get(f"/investigations/{inv_id}", headers=h)
         print(f"AT-01 duration_ms={int((time.perf_counter()-t0)*1000)} cost_usd={inv.json()['spent_cost_usd']}")
 
@@ -164,12 +173,18 @@ async def test_at04_steering_prune_and_fork_under_5s():
                 json={"title": "AT-04", "goal": "Inspect", "autonomy_level": "auto", "permission_accepted": True},
             )
         ).json()["id"]
+        await client.post(f"/investigations/{inv_id}/start?sync_steps=1", headers=h)
         g = (await client.get(f"/investigations/{inv_id}/graph", headers=h)).json()
+        # Prune active hypothesis node, then fork from root with a hint and run next step
+        target_node = g["nodes"][-1]["id"]
         root_id = g["nodes"][0]["id"]
-        await client.post(f"/nodes/{root_id}/prune", headers=h, json={"reason": "Wrong path"})
+        await client.post(f"/nodes/{target_node}/prune", headers=h, json={"reason": "Wrong path"})
         fk = await client.post(f"/nodes/{root_id}/fork", headers=h, json={"hint": "Use little endian"})
         assert fk.status_code == 200
         assert fk.json()["hint"] == "Use little endian"
+        await client.post(f"/investigations/{inv_id}/start?sync_steps=1", headers=h)
+        g2 = (await client.get(f"/investigations/{inv_id}/graph", headers=h)).json()
+        assert any(b["active"] and b["hint"] == "Use little endian" for b in g2["branches"])
         assert (time.perf_counter() - t0) < 5.0
 
 

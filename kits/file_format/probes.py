@@ -211,11 +211,41 @@ def structure_template(params: dict[str, Any], artifact_paths: list[str]) -> dic
     if checksum_spec.get("type", "none") != "none":
         field_table.append({"name": checksum_spec["type"], "offset": "EOF-4", "size": 4, "type": f"uint32_{endianness[0]}e"})
 
+    ksy_lines = [
+        "meta:",
+        "  id: inferred_format",
+        f"  endian: {'be' if endianness == 'big' else 'le'}",
+        "seq:",
+    ]
+    for fld in fields_spec:
+        ftype = fld["type"]
+        name = fld["name"]
+        if ftype in ("char", "bytes"):
+            ksy_lines.append(f"  - id: {name}")
+            if ftype == "char":
+                ksy_lines.append("    type: str")
+                ksy_lines.append("    encoding: ASCII")
+            ksy_lines.append(f"    size: {int(fld.get('size', 4))}")
+        elif ftype == "uint8":
+            ksy_lines.append(f"  - id: {name}")
+            ksy_lines.append("    type: u1")
+        elif ftype == "uint16":
+            ksy_lines.append(f"  - id: {name}")
+            ksy_lines.append("    type: u2")
+        elif ftype == "uint32":
+            ksy_lines.append(f"  - id: {name}")
+            ksy_lines.append("    type: u4")
+        elif ftype == "length_prefixed_records":
+            ksy_lines.append(f"  - id: {name}")
+            ksy_lines.append("    type: record")
+            ksy_lines.append("    repeat: eos")
+
     return {
         "parsed_samples": parsed_samples,
         "all_valid": all_valid,
         "fields": field_table,
         "parser_stub": parser_stub,
+        "kaitai_ksy": "\n".join(ksy_lines) + "\n",
     }
 
 

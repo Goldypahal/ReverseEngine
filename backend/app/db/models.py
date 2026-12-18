@@ -35,6 +35,7 @@ class Investigation(Base):
     title: Mapped[str] = mapped_column(String(255))
     goal: Mapped[str] = mapped_column(Text)
     target_type: Mapped[str] = mapped_column(String(64), default="file_format")
+    target_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     autonomy_level: Mapped[str] = mapped_column(String(16), default="guided")  # step, guided, auto
     budgets: Mapped[dict] = mapped_column(
         JSON, default=lambda: {"max_cost_usd": 5.0, "max_wall_seconds": 1800, "max_probe_runs": 50}

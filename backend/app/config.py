@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     probe_runner_url: str = ""
     sandbox_mode: str = "subprocess"  # subprocess | runner | docker
 
+    # OIDC / SSO (FR-80)
+    oidc_issuer_url: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+
     # Stuck monitor thresholds (FR-50)
     stuck_probe_repeat_failures: int = 3
     stuck_no_confidence_steps: int = 8

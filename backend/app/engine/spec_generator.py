@@ -51,6 +51,9 @@ def generate_living_spec_markdown(
                     lines.append(f"| `{fld.get('name')}` | `{fld.get('offset')}` | `{fld.get('size')}` | `{fld.get('type')}` |")
             if stub:
                 lines.extend(["", "### Generated Parser Stub (Python)", "", "```python", stub.strip(), "```"])
+            ksy = out.get("kaitai_ksy", "")
+            if ksy:
+                lines.extend(["", "### Kaitai Struct Definition (.ksy)", "", "```yaml", ksy.strip(), "```"])
         elif pr.get("probe") == "schema_inference" and isinstance(out, dict) and out.get("spec"):
             lines.extend(["", "## Inferred OpenAPI 3.0 Specification", "", "```json", json.dumps(out["spec"], indent=2), "```"])
 

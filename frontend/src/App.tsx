@@ -220,17 +220,17 @@ export default function App() {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const notes = [newTargetUrl ? `Target URL: ${newTargetUrl}` : "", newContextNotes].filter(Boolean).join("\n");
     const res = await api.createInvestigation({
       title: newTitle,
       goal: newGoal,
+      target_url: newTargetUrl || undefined,
       autonomy_level: newAutonomy,
       permission_basis: newPermission,
       permission_accepted: permissionAccepted,
       budgets: { max_cost_usd: newMaxCost, max_wall_seconds: newMaxWall, max_probe_runs: newMaxRuns },
       scope_hosts: hosts,
       rate_limit_rps: newRateLimit,
-      context_notes: notes,
+      context_notes: newContextNotes,
     });
     if (uploadFiles) {
       for (let i = 0; i < uploadFiles.length; i++) {
