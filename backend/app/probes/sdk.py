@@ -1,16 +1,21 @@
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+import httpx
 import jsonschema
 import yaml
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.probes.scope_proxy import ScopeEnforcingProxy
 
 
 class ProbeDefinition(BaseModel):
@@ -153,8 +158,39 @@ def build_container_command(
         cmd.extend(["--security-opt", f"seccomp={profile.resolve()}"])
     for idx, p in enumerate(artifact_paths):
         cmd.extend(["-v", f"{Path(p).resolve()}:/target/sample_{idx}:ro"])
-    cmd.append(f"reversescope-kit-{kit_name}:{probe.name}")
+    cmd.append(f"reversescope-kit-{kit_name}:latest")
     return cmd
+
+
+def _run_in_isolated_subprocess(
+    kit_folder: Path,
+    entrypoint: str,
+    params: dict[str, Any],
+    artifact_paths: list[str],
+    timeout_seconds: int,
+) -> tuple[int, str, str]:
+    """Execute probe in a clean subprocess with secrets stripped and timeout enforced (FR-27, NFR-06, NFR-10)."""
+    entrypoint_script = kit_folder.parent / "runner_entrypoint.py"
+    clean_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "PYTHONPATH": str(kit_folder),
+        "PYTHONNOUSERSITE": "1",
+    }
+    payload = json.dumps({"entrypoint": entrypoint, "params": params, "artifact_paths": artifact_paths})
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(entrypoint_script)],
+            input=payload,
+            text=True,
+            capture_output=True,
+            timeout=timeout_seconds,
+            env=clean_env,
+            cwd=str(kit_folder),
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Probe timed out after {timeout_seconds}s"
 
 
 def execute_probe(
@@ -165,10 +201,9 @@ def execute_probe(
     scope_hosts: list[str] | None = None,
     rate_limit_rps: float | None = None,
 ) -> ProbeExecutionResult:
-    """Run a probe safely, validating schemas and capturing full audit metadata (FR-26, NFR-06, SR-02)."""
+    """Run a probe in an isolated runner/subprocess, validating schemas and enforcing scope (FR-26, FR-27, NFR-06, SR-02)."""
     kit, probe = registry.get_probe(full_name)
     start = time.perf_counter()
-    # Never allow model parameters to override investigation rate limit (SR-05)
     safe_params = dict(params)
     safe_params.pop("rate_limit_rps", None)
     container_cmd = build_container_command(kit.manifest.name, probe, artifact_paths)
@@ -189,31 +224,64 @@ def execute_probe(
             tool_version=kit.manifest.version,
         )
 
-    # Scope enforcement and investigation rate limit for network probes (SR-02, SR-05)
+    # Scope enforcement via ScopeEnforcingProxy and investigation rate limit for network probes (SR-02, SR-05)
     if probe.risk_level == "network":
-        scope_err = check_scope_hosts(safe_params, scope_hosts or [])
-        if scope_err:
-            dur = int((time.perf_counter() - start) * 1000)
+        proxy = ScopeEnforcingProxy(scope_hosts or [], rate_limit_rps or settings.default_web_rate_limit_rps)
+        url = safe_params.get("url") or safe_params.get("host") or safe_params.get("target_url")
+        if url:
+            ok, scope_err = proxy.is_allowed(str(url))
+            if not ok:
+                dur = int((time.perf_counter() - start) * 1000)
+                return ProbeExecutionResult(
+                    exit_code=403,
+                    stdout="",
+                    stderr=scope_err,
+                    output={"error": scope_err, "blocked_by_scope": True},
+                    duration_ms=dur,
+                    command=cmd,
+                    tool_version=kit.manifest.version,
+                )
+        safe_params["rate_limit_rps"] = rate_limit_rps if rate_limit_rps is not None else settings.default_web_rate_limit_rps
+
+    try:
+        if settings.probe_runner_url:
+            with httpx.Client(timeout=probe.timeout_seconds + 5) as client:
+                resp = client.post(
+                    f"{settings.probe_runner_url.rstrip('/')}/run",
+                    json={
+                        "kit": kit.manifest.name,
+                        "entrypoint": probe.entrypoint,
+                        "params": safe_params,
+                        "artifact_paths": artifact_paths,
+                        "timeout_seconds": probe.timeout_seconds,
+                    },
+                )
+                resp.raise_for_status()
+                rjson = resp.json()
+                rc, raw_out, raw_err = rjson["exit_code"], rjson["stdout"], rjson["stderr"]
+        else:
+            rc, raw_out, raw_err = _run_in_isolated_subprocess(
+                kit.folder, probe.entrypoint, safe_params, artifact_paths, probe.timeout_seconds
+            )
+
+        dur = max(1, int((time.perf_counter() - start) * 1000))
+        if rc != 0:
             return ProbeExecutionResult(
-                exit_code=403,
-                stdout="",
-                stderr=scope_err,
-                output={"error": scope_err, "blocked_by_scope": True},
+                exit_code=rc,
+                stdout=raw_out,
+                stderr=raw_err or f"Probe exited with code {rc}",
+                output={"error": raw_err or f"exit {rc}"},
                 duration_ms=dur,
                 command=cmd,
                 tool_version=kit.manifest.version,
             )
-        safe_params["rate_limit_rps"] = rate_limit_rps if rate_limit_rps is not None else settings.default_web_rate_limit_rps
 
-    try:
-        handler = kit.get_handler(probe.name)
-        output = handler(params=safe_params, artifact_paths=artifact_paths)
+        output = json.loads(raw_out)
         jsonschema.validate(instance=output, schema=probe.output_schema)
-        dur = max(1, int((time.perf_counter() - start) * 1000))
         return ProbeExecutionResult(
             exit_code=0,
             stdout=json.dumps(output, indent=2),
-            stderr="",
+            stderr=raw_err,
             output=output,
             duration_ms=dur,
             command=cmd,

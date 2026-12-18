@@ -9,7 +9,7 @@ os.environ["ARTIFACT_DIR"] = "./data/test_phase2_artifacts"
 os.environ["KITS_DIR"] = str((Path(__file__).resolve().parents[2] / "kits").resolve())
 
 from app.config import settings  # noqa: E402
-from app.db.models import Finding, Node  # noqa: E402
+from app.db.models import Finding, Investigation, Node  # noqa: E402
 from app.db.session import Base, async_session_factory, engine  # noqa: E402
 from app.engine.agent import _probe_supports_claim, run_single_step, summarize_state_of_knowledge  # noqa: E402
 from app.engine.stuck_monitor import evaluate_stuck_triggers  # noqa: E402
@@ -105,8 +105,10 @@ async def test_turn_without_probe_does_not_complete():
             json={"title": "No Probe", "goal": "Inspect", "autonomy_level": "auto", "permission_accepted": True},
         )
         inv_id = inv.json()["id"]
-        await client.post(f"/investigations/{inv_id}/start", headers=h)
         async with async_session_factory() as db:
+            row = await db.get(Investigation, inv_id)
+            row.status = "running"
+            await db.commit()
             await run_single_step(db, inv_id, KitRegistry(), _NoProbeAdapter())
             await db.commit()
             await run_single_step(db, inv_id, KitRegistry(), _NoProbeAdapter())

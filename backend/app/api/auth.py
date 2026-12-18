@@ -3,10 +3,11 @@ import bcrypt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db.models import Investigation, User
+from app.db.models import Investigation, InvestigationShare, User
 from app.db.session import get_db
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -55,11 +56,26 @@ async def get_current_user(
     return await decode_user_from_token(creds.credentials, db)
 
 
-def require_investigation_access(inv: Investigation, user: User, *, write: bool = False, allow_reviewer_comment: bool = False) -> None:
-    """Enforce ownership and RBAC (FR-81)."""
+async def require_investigation_access(
+    inv: Investigation,
+    user: User,
+    db: AsyncSession,
+    *,
+    write: bool = False,
+    allow_reviewer_comment: bool = False,
+) -> None:
+    """Enforce ownership, explicit reviewer sharing, and RBAC (FR-81, FR-83)."""
     if user.role == "Admin":
         return
     if user.role == "Reviewer":
+        share_res = await db.execute(
+            select(InvestigationShare).where(
+                InvestigationShare.investigation_id == inv.id,
+                InvestigationShare.user_email == user.email,
+            )
+        )
+        if not share_res.scalar_one_or_none():
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Investigation not shared with this reviewer")
         if not write or allow_reviewer_comment:
             return
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Reviewers have read and comment access only")

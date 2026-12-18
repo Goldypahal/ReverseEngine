@@ -110,6 +110,9 @@ class ClaudeAdapter(LLMAdapter):
                 )
             except Exception as exc:
                 last_err = exc
+                status_code = getattr(exc, "status_code", None)
+                if status_code is not None and 400 <= int(status_code) < 500 and int(status_code) != 429:
+                    raise RuntimeError(f"Claude API client error ({status_code}): {exc}") from exc
                 if attempt < 4:
                     await asyncio.sleep(0.5 * (2**attempt))
         raise RuntimeError(f"Claude API failed after 5 attempts: {last_err}")
@@ -198,6 +201,10 @@ class NvidiaAdapter(LLMAdapter):
                 )
             except Exception as exc:
                 last_err = exc
+                resp_obj = getattr(exc, "response", None)
+                status_code = getattr(resp_obj, "status_code", None)
+                if status_code is not None and 400 <= int(status_code) < 500 and int(status_code) != 429:
+                    raise RuntimeError(f"NVIDIA NIM API client error ({status_code}): {exc}") from exc
                 if attempt < 4:
                     await asyncio.sleep(0.5 * (2**attempt))
         raise RuntimeError(f"NVIDIA NIM API failed after 5 attempts: {last_err}")

@@ -15,6 +15,20 @@ services:
       timeout: 5s
       retries: 5
 
+  probe-runner:
+    build:
+      context: ./probe_runner
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      KITS_DIR: /app/kits
+    volumes:
+      - ./kits:/app/kits:ro
+      - artifacts:/data/artifacts:ro
+
   backend:
     build:
       context: ./backend
@@ -27,6 +41,7 @@ services:
       CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-sonnet-5-5}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}
+      PROBE_RUNNER_URL: http://probe-runner:8100
       JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
     ports:
       - "8000:8000"
@@ -36,6 +51,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      probe-runner:
+        condition: service_started
 
   frontend:
     build:

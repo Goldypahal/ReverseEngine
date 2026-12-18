@@ -48,3 +48,7 @@ class CheckpointAnswerRequest(BaseModel):
 
 class VerdictRequest(BaseModel):
     verdict: str  # confirmed | rejected
+
+
+class ShareRequest(BaseModel):
+    email: str

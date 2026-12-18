@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     token_expire_minutes: int = 60 * 24
 
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    probe_runner_url: str = ""
+    sandbox_mode: str = "subprocess"  # subprocess | runner | docker
 
     # Stuck monitor thresholds (FR-50)
     stuck_probe_repeat_failures: int = 3

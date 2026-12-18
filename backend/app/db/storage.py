@@ -1,11 +1,49 @@
 import hashlib
 import shutil
 from pathlib import Path
+from fastapi import HTTPException, UploadFile
 from app.config import settings
+
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB (FR-01)
 
 
 def compute_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+async def stream_artifact_upload(investigation_id: str, file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> tuple[str, str, int, bytes]:
+    """Stream uploaded file in 1MB chunks to disk while computing SHA-256 and enforcing max_bytes (FR-01, FR-07)."""
+    base_dir = Path(settings.artifact_dir) / investigation_id
+    base_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(file.filename or "upload.bin").name
+    tmp_path = base_dir / f".tmp_{safe_name}"
+    hasher = hashlib.sha256()
+    total = 0
+    head_sample = bytearray()
+
+    try:
+        with tmp_path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail=f"File exceeds max size of {max_bytes} bytes")
+                hasher.update(chunk)
+                out.write(chunk)
+                if len(head_sample) < 262144:
+                    head_sample.extend(chunk[: 262144 - len(head_sample)])
+        sha = hasher.hexdigest()
+        target = base_dir / f"{sha[:12]}_{safe_name}"
+        if target.exists():
+            tmp_path.unlink(missing_ok=True)
+        else:
+            tmp_path.rename(target)
+        return str(target.resolve()), sha, total, bytes(head_sample)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def store_artifact_bytes(investigation_id: str, filename: str, data: bytes) -> tuple[str, str, int]:

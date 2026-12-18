@@ -9,10 +9,11 @@
 - Set `CORS_ORIGINS` to your exact HTTPS origin(s) and `APP_ENV=prod`.
 
 ## 3. Secrets Management (NFR-10)
-- Never commit `.env` or API keys. Inject `ANTHROPIC_API_KEY`, `JWT_SECRET` (minimum 32 random bytes), and `DATABASE_URL` via your secrets manager (Vault, AWS Secrets Manager, Docker Secrets).
+- Never commit `.env` or API keys. Inject `ANTHROPIC_API_KEY`, `NVIDIA_API_KEY`, `JWT_SECRET` (minimum 32 random bytes), and `DATABASE_URL` via your secrets manager (Vault, AWS Secrets Manager, Docker Secrets).
 - `APP_ENV=prod` refuses to start if `JWT_SECRET` is left at its default value.
 
-## 4. Container Sandbox & Docker Socket Mitigation (FR-27, NFR-08)
-- The API container (`backend`) **never** mounts `/var/run/docker.sock`.
-- Each probe kit (`kits/file_format`, `kits/web_api`) runs as non-root (`1000:1000`), `--read-only`, `--network=none` (for offline kits), `--security-opt seccomp=kits/seccomp-probe.json`, and `--cpus=1.0 --memory=512m`.
-- Network-capable probes route exclusively through `ScopeEnforcingProxy` (`SR-02`), which blocks and logs any host outside `Investigation.scope_hosts`.
+## 4. Isolated Probe Execution & Scope Enforcement (FR-27, NFR-08, SR-02)
+- The API container (`backend`) **never** mounts `/var/run/docker.sock` and never imports/executes kit code in-process.
+- In Docker Compose, `backend` delegates probe execution over HTTP to the separate `probe-runner` container (`read_only: true`, `no-new-privileges:true`, `mem_limit: 512m`, `cpus: 1.0`, `kits` & `artifacts` mounted `:ro`, and zero API secrets in its environment).
+- In local/test mode without `PROBE_RUNNER_URL`, `execute_probe` spawns an isolated OS subprocess with API secret environment variables stripped and `timeout_seconds` enforced.
+- Network probes validate target URLs through `ScopeEnforcingProxy` (blocking out-of-scope hosts, private/loopback IPs, and off-scope redirects). For full kernel-level network egress blocking in production, pair `probe-runner` with an egress firewall / gVisor runtime.

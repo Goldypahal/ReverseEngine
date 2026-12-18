@@ -64,13 +64,15 @@ async def test_auth_login_reviewer_and_endpoints():
         assert (await client.post(f"/investigations/{inv_id}/resume", headers=h)).status_code == 200
         assert (await client.post(f"/investigations/{inv_id}/stop", headers=h)).status_code == 200
 
-        # Reviewer role: can read & comment, cannot create or pause
+        # Reviewer role: blocked until explicitly shared, then can read & comment, cannot create or pause
         async with async_session_factory() as db:
             rev = User(email="rev@x.com", name="Rev", role="Reviewer", password_hash=hash_password("pw"))
             db.add(rev)
             await db.commit()
         rev_tok = (await client.post("/auth/login", json={"email": "rev@x.com", "password": "pw"})).json()["token"]
         rh = {"Authorization": f"Bearer {rev_tok}"}
+        assert (await client.get(f"/investigations/{inv_id}", headers=rh)).status_code == 403
+        assert (await client.post(f"/investigations/{inv_id}/share", headers=h, json={"email": "rev@x.com"})).status_code == 200
         assert (await client.get(f"/investigations/{inv_id}", headers=rh)).status_code == 200
         assert (await client.post(f"/investigations/{inv_id}/pause", headers=rh)).status_code == 403
         g = await client.get(f"/investigations/{inv_id}/graph", headers=rh)
