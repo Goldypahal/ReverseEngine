@@ -44,8 +44,14 @@ export default function App() {
   const [activeId, setActiveId] = useState<string>("");
   const [graph, setGraph] = useState<GraphData | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"graph" | "timeline">("graph");
+  const [viewMode, setViewMode] = useState<"graph" | "timeline" | "branches">("graph");
   const [typeFilter, setTypeFilter] = useState<string>("all");
+  const [branchFilter, setBranchFilter] = useState<string>("all");
+  const [minConfidence, setMinConfidence] = useState<number>(0);
+  const [editingHyp, setEditingHyp] = useState<boolean>(false);
+  const [editTitle, setEditTitle] = useState<string>("");
+  const [editBody, setEditBody] = useState<string>("");
+  const [shareEmail, setShareEmail] = useState<string>("");
   const [commentText, setCommentText] = useState("");
   const [steeringMode, setSteeringMode] = useState<"none" | "prune" | "fork">("none");
   const [steeringInput, setSteeringInput] = useState("");
@@ -162,8 +168,13 @@ export default function App() {
 
   const filteredNodes = useMemo(() => {
     if (!graph) return [];
-    return graph.nodes.filter((n) => typeFilter === "all" || n.type === typeFilter);
-  }, [graph, typeFilter]);
+    return graph.nodes.filter(
+      (n) =>
+        (typeFilter === "all" || n.type === typeFilter) &&
+        (branchFilter === "all" || n.branch_id === branchFilter) &&
+        n.confidence >= minConfidence
+    );
+  }, [graph, typeFilter, branchFilter, minConfidence]);
 
   // Hierarchical tree layout computed from parent_ids
   const rfNodes: Node[] = useMemo(() => {
@@ -442,8 +453,21 @@ export default function App() {
               <option value="finding">Findings</option>
               <option value="checkpoint">Checkpoints</option>
             </select>
-            <button className="btn" onClick={() => setViewMode((m) => (m === "graph" ? "timeline" : "graph"))}>
-              {viewMode === "graph" ? "Timeline View" : "Graph View"}
+            <select value={branchFilter} onChange={(e) => setBranchFilter(e.target.value)} aria-label="Filter by branch">
+              <option value="all">All Branches</option>
+              {(graph?.branches || []).map((b, i) => (
+                <option key={b.id} value={b.id}>
+                  Branch {i + 1} ({b.active ? "active" : "pruned"})
+                </option>
+              ))}
+            </select>
+            <select value={String(minConfidence)} onChange={(e) => setMinConfidence(Number(e.target.value))} aria-label="Filter by min confidence">
+              <option value="0">Confidence ≥ 0%</option>
+              <option value="0.5">Confidence ≥ 50%</option>
+              <option value="0.75">Confidence ≥ 75%</option>
+            </select>
+            <button className="btn" onClick={() => setViewMode((m) => (m === "graph" ? "timeline" : m === "timeline" ? "branches" : "graph"))}>
+              {viewMode === "graph" ? "Timeline" : viewMode === "timeline" ? "Compare Branches" : "Graph"}
             </button>
           </div>
 
@@ -458,7 +482,7 @@ export default function App() {
               <Controls />
               <MiniMap />
             </ReactFlow>
-          ) : (
+          ) : viewMode === "timeline" ? (
             <div style={{ padding: "3.5rem 1rem 1rem", overflowY: "auto", height: "100%" }}>
               {filteredNodes.map((n) => (
                 <div key={n.id} className="feed-item" onClick={() => setSelectedNodeId(n.id)}>
@@ -466,6 +490,26 @@ export default function App() {
                   <div style={{ fontSize: "0.78rem", opacity: 0.8 }}>{n.body.slice(0, 140)}</div>
                 </div>
               ))}
+            </div>
+          ) : (
+            <div style={{ padding: "3.5rem 1rem 1rem", overflowY: "auto", height: "100%", display: "grid", gap: 10 }}>
+              {(graph?.branches || []).map((b, i) => {
+                const bNodes = (graph?.nodes || []).filter((n) => n.branch_id === b.id);
+                const confirmed = bNodes.filter((n) => n.status === "confirmed").length;
+                return (
+                  <div key={b.id} className="node-card" style={{ maxWidth: "100%" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong>Branch {i + 1}</strong>
+                      <span className="badge">{b.active ? "active" : "inactive/pruned"}</span>
+                    </div>
+                    <div style={{ fontSize: "0.8rem", marginTop: 4 }}>Hint: {b.hint || "none"}</div>
+                    {b.pruned_reason && <div style={{ fontSize: "0.78rem", color: "#ef4444" }}>Pruned: {b.pruned_reason}</div>}
+                    <div style={{ fontSize: "0.78rem", marginTop: 4 }}>
+                      Nodes: {bNodes.length} · Confirmed: {confirmed}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -544,7 +588,63 @@ export default function App() {
                 >
                   Why?
                 </button>
+                {selectedNode.type === "hypothesis" && (
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      setEditTitle(selectedNode.title);
+                      setEditBody(selectedNode.body);
+                      setEditingHyp((v) => !v);
+                    }}
+                  >
+                    Edit Hypothesis
+                  </button>
+                )}
+                {selectedNode.type === "probe" && (
+                  <button className="btn" onClick={() => api.rerunProbe(selectedNode.id).then(refreshGraph)}>
+                    Re-run Probe
+                  </button>
+                )}
               </div>
+
+              {editingHyp && selectedNode.type === "hypothesis" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                  <textarea rows={2} value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      await api.editHypothesis(selectedNode.id, editTitle, editBody);
+                      setEditingHyp(false);
+                      refreshGraph();
+                    }}
+                  >
+                    Save Hypothesis
+                  </button>
+                </div>
+              )}
+
+              {activeId && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    style={{ flex: 1 }}
+                    placeholder="Share with reviewer email..."
+                    value={shareEmail}
+                    onChange={(e) => setShareEmail(e.target.value)}
+                  />
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      if (!shareEmail.trim()) return;
+                      await api.shareInvestigation(activeId, shareEmail.trim());
+                      setShareEmail("");
+                      alert("Shared with reviewer");
+                    }}
+                  >
+                    Share
+                  </button>
+                </div>
+              )}
 
               {steeringMode !== "none" && (
                 <div style={{ display: "flex", gap: 6 }}>

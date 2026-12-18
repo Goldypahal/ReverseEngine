@@ -97,3 +97,23 @@ def wrap_untrusted(label: str, content: str) -> str:
         f"{escaped}\n"
         f"</untrusted_data>"
     )
+
+
+PII_PATTERNS = [
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("api_key", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|nvapi-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,})\b")),
+    ("bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}")),
+]
+
+
+def scan_and_redact_pii(text: str, redact: bool = True) -> tuple[str, list[str]]:
+    """Detect and optionally redact PII / secrets in targets and exported specs (SR-07, NFR-10)."""
+    found_types: list[str] = []
+    out = text
+    for label, pat in PII_PATTERNS:
+        if pat.search(out):
+            found_types.append(label)
+            if redact:
+                out = pat.sub(f"[REDACTED:{label.upper()}]", out)
+    return out, found_types

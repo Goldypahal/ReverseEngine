@@ -48,11 +48,20 @@ export interface StuckEvent {
   resolved_by_node: string | null;
 }
 
+export interface GraphBranch {
+  id: string;
+  forked_from_node: string | null;
+  hint: string | null;
+  active: boolean;
+  pruned_reason: string | null;
+}
+
 export interface GraphData {
   investigation_status: string;
   spent_cost_usd: number;
   nodes: GraphNode[];
   edges: GraphEdge[];
+  branches?: GraphBranch[];
   findings: Finding[];
   stuck_events: StuckEvent[];
 }

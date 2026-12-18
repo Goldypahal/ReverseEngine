@@ -83,24 +83,39 @@ def render_spec_html(md_text: str, title: str = "Living Specification") -> str:
 
 
 def render_minimal_pdf(md_text: str) -> bytes:
-    """Generate a valid single/multi-line minimal PDF document without heavy native dependencies."""
-    lines = [line[:90].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") for line in md_text.splitlines()[:45]]
-    text_ops = ["BT", "/F1 10 Tf", "50 760 Td", "14 TL"]
-    for i, line in enumerate(lines):
-        if i == 0:
-            text_ops.append(f"({line}) Tj")
-        else:
-            text_ops.append(f"T* ({line}) Tj")
-    text_ops.append("ET")
-    stream_data = "\n".join(text_ops).encode("latin-1", errors="replace")
+    """Generate a valid multi-page PDF document from the Living Spec."""
+    all_lines = [
+        line[:92].replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        for line in md_text.splitlines()
+    ] or ["Living Specification"]
+    lines_per_page = 46
+    pages = [all_lines[i : i + lines_per_page] for i in range(0, len(all_lines), lines_per_page)]
 
-    objects = [
+    # Object 1: Catalog, Object 2: Pages, Object 3: Font, then pairs of (Page, Content)
+    num_pages = len(pages)
+    page_ids = [4 + i * 2 for i in range(num_pages)]
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
+
+    objects: list[bytes] = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
-        f"4 0 obj << /Length {len(stream_data)} >> stream\n".encode("ascii") + stream_data + b"\nendstream endobj\n",
-        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {num_pages} >> endobj\n".encode("ascii"),
+        b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
     ]
+    for i, page_lines in enumerate(pages):
+        pid = 4 + i * 2
+        cid = pid + 1
+        text_ops = ["BT", "/F1 10 Tf", "50 760 Td", "14 TL"]
+        for j, ln in enumerate(page_lines):
+            text_ops.append(f"({ln}) Tj" if j == 0 else f"T* ({ln}) Tj")
+        text_ops.append("ET")
+        stream_data = "\n".join(text_ops).encode("latin-1", errors="replace")
+        objects.append(
+            f"{pid} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {cid} 0 R /Resources << /Font << /F1 3 0 R >> >> >> endobj\n".encode("ascii")
+        )
+        objects.append(
+            f"{cid} 0 obj << /Length {len(stream_data)} >> stream\n".encode("ascii") + stream_data + b"\nendstream endobj\n"
+        )
+
     pdf = bytearray(b"%PDF-1.4\n")
     offsets = []
     for obj in objects:

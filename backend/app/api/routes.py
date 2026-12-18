@@ -18,6 +18,7 @@ from app.api.schemas import (
     CheckpointAnswerRequest,
     CommentRequest,
     CreateInvestigationRequest,
+    EditNodeRequest,
     ForkRequest,
     LoginRequest,
     OidcCallbackRequest,
@@ -43,7 +44,7 @@ from app.db.models import (
 from app.db.session import async_session_factory, get_db
 from app.db.storage import delete_investigation_artifacts, store_artifact_bytes, stream_artifact_upload
 from app.engine.agent import run_single_step, runner
-from app.engine.safety import detect_prompt_injection
+from app.engine.safety import detect_prompt_injection, scan_and_redact_pii
 from app.engine.spec_generator import generate_living_spec_markdown, render_minimal_pdf, render_spec_html
 from app.engine.ws_manager import ws_manager
 from app.llm.adapter import get_llm_adapter
@@ -110,7 +111,42 @@ async def oidc_login():
 async def oidc_callback(req: OidcCallbackRequest, db: AsyncSession = Depends(get_db)):
     if not settings.oidc_issuer_url:
         raise HTTPException(status_code=501, detail="OIDC is not configured")
-    if not req.subject or not req.email:
+
+    sub = req.subject
+    email = req.email
+    name = req.name
+    id_token = req.id_token
+
+    if req.code:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            tok_resp = await client.post(
+                f"{settings.oidc_issuer_url.rstrip('/')}/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": req.code,
+                    "client_id": settings.oidc_client_id,
+                    "client_secret": settings.oidc_client_secret,
+                    **({"redirect_uri": req.redirect_uri} if req.redirect_uri else {}),
+                },
+            )
+            tok_resp.raise_for_status()
+            id_token = tok_resp.json().get("id_token")
+
+    if id_token:
+        import jwt as pyjwt
+
+        jwks_client = pyjwt.PyJWKClient(f"{settings.oidc_issuer_url.rstrip('/')}/.well-known/jwks.json")
+        signing_key = jwks_client.get_signing_key_from_jwt(id_token)
+        claims = pyjwt.decode(id_token, signing_key.key, algorithms=["RS256"], audience=settings.oidc_client_id)
+        sub = claims.get("sub")
+        email = claims.get("email")
+        name = claims.get("name")
+    elif settings.app_env.lower() != "dev":
+        raise HTTPException(status_code=400, detail="OIDC code or id_token required outside dev mode")
+
+    if not sub or not email:
         raise HTTPException(status_code=400, detail="OIDC subject and email are required")
     res = await db.execute(select(User).where((User.sso_subject == req.subject) | (User.email == req.email)))
     user = res.scalar_one_or_none()
@@ -294,7 +330,8 @@ async def upload_artifact(
         "artifact_uploaded",
         {"artifact_id": art.id, "filename": art.filename, "sha256": sha256, "size": size},
     )
-    hits = detect_prompt_injection(head_sample.decode("utf-8", errors="ignore"))
+    sample_text = head_sample.decode("utf-8", errors="ignore")
+    hits = detect_prompt_injection(sample_text)
     if hits:
         await append_event(
             db,
@@ -302,6 +339,15 @@ async def upload_artifact(
             "system",
             "prompt_injection_detected",
             {"artifact_id": art.id, "filename": art.filename, "patterns": hits},
+        )
+    _, pii_types = scan_and_redact_pii(sample_text, redact=False)
+    if pii_types:
+        await append_event(
+            db,
+            inv.id,
+            "system",
+            "pii_detected",
+            {"artifact_id": art.id, "filename": art.filename, "pii_types": pii_types},
         )
     await db.commit()
     return {"id": art.id, "filename": art.filename, "sha256": art.sha256, "size": art.size, "target_type": inv.target_type}
@@ -796,6 +842,87 @@ async def reject_probe_node(
     return {"rejected": True, "node_id": node.id, "investigation_status": inv.status}
 
 
+@router.patch("/nodes/{node_id}")
+async def edit_hypothesis_node(
+    node_id: str,
+    req: EditNodeRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Edit a hypothesis directly (FR-47)."""
+    node = await db.get(Node, node_id)
+    if not node or node.type != "hypothesis":
+        raise HTTPException(status_code=404, detail="Hypothesis node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    await require_investigation_access(inv, user, db, write=True)
+    node.title = req.title
+    node.body = req.body or node.body
+    node.created_by = "user"
+    await append_event(db, node.investigation_id, user.email, "hypothesis_edited", {"node_id": node.id, "title": req.title})
+    await db.commit()
+    return {"id": node.id, "title": node.title, "body": node.body}
+
+
+@router.post("/nodes/{node_id}/rerun")
+async def rerun_probe_node(
+    node_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Re-run a probe node with identical parameters for reproducibility."""
+    node = await db.get(Node, node_id)
+    if not node or node.type != "probe":
+        raise HTTPException(status_code=404, detail="Probe node not found")
+    inv = await db.get(Investigation, node.investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    await require_investigation_access(inv, user, db, write=True)
+    meta = node.metadata_json or {}
+    tool_name = meta.get("tool_name")
+    params = meta.get("params", {})
+    arts = list((await db.execute(select(Artifact).where(Artifact.investigation_id == node.investigation_id))).scalars().all())
+    exec_res = execute_probe(
+        runner.registry,
+        tool_name,
+        params,
+        [a.storage_uri for a in arts],
+        scope_hosts=inv.scope_hosts,
+        rate_limit_rps=inv.rate_limit_rps,
+    )
+    pr = ProbeRun(
+        investigation_id=node.investigation_id,
+        node_id=node.id,
+        kit=tool_name.split("__")[0],
+        probe=tool_name.split("__")[1],
+        params=params,
+        tool_version=exec_res.tool_version,
+        command=exec_res.command,
+        exit_code=exec_res.exit_code,
+        duration_ms=exec_res.duration_ms,
+        approved_by=user.email,
+    )
+    db.add(pr)
+    res_node = Node(
+        investigation_id=node.investigation_id,
+        branch_id=node.branch_id,
+        parent_ids=[node.id],
+        type="result",
+        title=f"Re-run Result: {tool_name} (exit {exec_res.exit_code})",
+        body=exec_res.stdout[:2000] if exec_res.stdout else exec_res.stderr[:2000],
+        confidence=0.85 if exec_res.exit_code == 0 else 0.25,
+        status="confirmed" if exec_res.exit_code == 0 else "refuted",
+        created_by="user",
+        metadata_json={"output": exec_res.output, "rerun": True},
+    )
+    db.add(res_node)
+    await db.flush()
+    await append_event(db, node.investigation_id, user.email, "probe_rerun", {"probe_node_id": node.id, "probe_run_id": pr.id, "exit_code": exec_res.exit_code})
+    await db.commit()
+    return {"rerun": True, "exit_code": exec_res.exit_code, "result_node_id": res_node.id}
+
+
 @router.post("/findings/{finding_id}/verdict")
 async def set_finding_verdict(
     finding_id: str,
@@ -966,6 +1093,7 @@ async def answer_checkpoint(
 async def export_spec(
     investigation_id: str,
     format: str = Query(default="md", pattern="^(md|html|pdf)$"),
+    redact: bool = Query(default=True),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -992,6 +1120,8 @@ async def export_spec(
         ],
         probe_runs=[{"probe": pr.probe, "output_preview": node_outputs.get(pr.node_id, {})} for pr in prs],
     )
+    if redact:
+        md_text, _ = scan_and_redact_pii(md_text, redact=True)
     if format == "html":
         return HTMLResponse(content=render_spec_html(md_text, inv.title))
     if format == "pdf":

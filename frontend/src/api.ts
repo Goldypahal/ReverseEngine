@@ -65,6 +65,14 @@ export const api = {
   rewind: (nodeId: string) => req(`/nodes/${nodeId}/rewind`, { method: "POST" }),
   approveNode: (nodeId: string) => req(`/nodes/${nodeId}/approve`, { method: "POST" }),
   rejectNode: (nodeId: string) => req(`/nodes/${nodeId}/reject`, { method: "POST" }),
+  editHypothesis: (nodeId: string, title: string, body: string) =>
+    req(`/nodes/${nodeId}`, { method: "PATCH", body: JSON.stringify({ title, body }) }),
+  rerunProbe: (nodeId: string) => req(`/nodes/${nodeId}/rerun`, { method: "POST" }),
+  shareInvestigation: (invId: string, email: string) =>
+    req<{ share_id: string; share_token: string }>(`/investigations/${invId}/share`, {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    }),
   deleteInvestigation: (invId: string) => req(`/investigations/${invId}`, { method: "DELETE" }),
   downloadSpec: async (invId: string, format: "md" | "html" | "pdf") => {
     const token = getAuthToken();

@@ -47,11 +47,19 @@ async def stream_artifact_upload(investigation_id: str, file: UploadFile, max_by
 
 
 def store_artifact_bytes(investigation_id: str, filename: str, data: bytes) -> tuple[str, str, int]:
-    """Store artifact immutably on local disk (S3-compatible abstraction) and return (uri, sha256, size)."""
+    """Store artifact immutably (local disk or S3-compatible bucket) and return (uri, sha256, size)."""
     sha = compute_sha256(data)
+    safe_name = Path(filename).name
+    if settings.storage_backend == "s3" and settings.s3_bucket:
+        import boto3  # optional runtime dependency for S3 deployments
+
+        client = boto3.client("s3", endpoint_url=settings.s3_endpoint_url or None)
+        key = f"{investigation_id}/{sha[:12]}_{safe_name}"
+        client.put_object(Bucket=settings.s3_bucket, Key=key, Body=data, ServerSideEncryption="AES256")
+        return f"s3://{settings.s3_bucket}/{key}", sha, len(data)
+
     base_dir = Path(settings.artifact_dir) / investigation_id
     base_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = Path(filename).name
     target = base_dir / f"{sha[:12]}_{safe_name}"
     if not target.exists():
         target.write_bytes(data)

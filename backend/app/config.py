@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
 
+    # Storage & Notifications (SRS 2.5, FR-53)
+    storage_backend: str = "local"  # local | s3
+    s3_bucket: str = ""
+    s3_endpoint_url: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_from: str = "noreply@reversescope.local"
+
     # Stuck monitor thresholds (FR-50)
     stuck_probe_repeat_failures: int = 3
     stuck_no_confidence_steps: int = 8

@@ -56,7 +56,14 @@ class ShareRequest(BaseModel):
 
 
 class OidcCallbackRequest(BaseModel):
+    code: str | None = None
+    redirect_uri: str | None = None
     id_token: str | None = None
     subject: str | None = None
     email: str | None = None
     name: str | None = None
+
+
+class EditNodeRequest(BaseModel):
+    title: str
+    body: str = ""

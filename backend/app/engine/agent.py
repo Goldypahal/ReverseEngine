@@ -10,6 +10,7 @@ from app.db.audit import append_event
 from app.db.models import Artifact, Branch, Edge, Finding, Investigation, ModelCall, Node, ProbeRun, StuckEvent
 from app.db.session import async_session_factory
 from app.db.storage import store_artifact_bytes
+from app.engine.notifications import send_checkpoint_notification
 from app.engine.safety import check_goal_intent_with_model, detect_prompt_injection, wrap_untrusted
 from app.engine.stuck_monitor import evaluate_drift, evaluate_stuck_triggers
 from app.engine.ws_manager import ws_manager
@@ -685,6 +686,7 @@ async def run_single_step(
                 "questions": stuck.questions[:3],
             },
         )
+        await send_checkpoint_notification(inv.id, stuck.trigger or "stuck", stuck.summary)
         return False
 
     return True
