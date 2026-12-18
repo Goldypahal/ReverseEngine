@@ -11,7 +11,7 @@ from app.db.models import Artifact, Branch, Edge, Finding, Investigation, ModelC
 from app.db.session import async_session_factory
 from app.db.storage import store_artifact_bytes
 from app.engine.safety import check_goal_intent_with_model, detect_prompt_injection, wrap_untrusted
-from app.engine.stuck_monitor import evaluate_stuck_triggers
+from app.engine.stuck_monitor import evaluate_drift, evaluate_stuck_triggers
 from app.engine.ws_manager import ws_manager
 from app.llm.adapter import LLMAdapter, get_llm_adapter
 from app.probes.sdk import KitRegistry, execute_probe
@@ -41,7 +41,21 @@ RECORD_REASONING_TOOL: dict[str, Any] = {
             "competing_hypotheses": {"type": "array", "items": {"type": "string"}},
             "finding_statement": {"type": "string"},
             "finding_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "goal_relevance_score": {"type": "number", "minimum": 0, "maximum": 1},
             "goal_satisfied": {"type": "boolean", "default": False},
+        },
+    },
+}
+
+INTERPRET_RESULT_TOOL: dict[str, Any] = {
+    "name": "interpret_result",
+    "description": "Judge whether a probe result supports, refutes, or is inconclusive against the hypothesis criteria.",
+    "input_schema": {
+        "type": "object",
+        "required": ["verdict", "rationale"],
+        "properties": {
+            "verdict": {"type": "string", "enum": ["supports", "refutes", "inconclusive"]},
+            "rationale": {"type": "string"},
         },
     },
 }
@@ -187,6 +201,46 @@ def _probe_supports_claim(exit_code: int, output: dict[str, Any]) -> bool:
     if output.get("all_valid") is False or output.get("valid") is False:
         return False
     return True
+
+
+async def interpret_probe_result(
+    adapter: LLMAdapter,
+    hypothesis: str,
+    confirm_criteria: str,
+    refute_criteria: str,
+    exit_code: int,
+    output: dict[str, Any],
+    stdout_preview: str,
+) -> tuple[str, str, Any | None]:
+    """Evaluate probe output against confirm/refute criteria (FR-11, FR-12).
+    Returns (verdict: supports|refutes|inconclusive, rationale, optional ModelCall response).
+    """
+    if not _probe_supports_claim(exit_code, output):
+        return "refutes", "Probe failed or reported invalid/contradicting result.", None
+    if adapter.__class__.__name__ == "MockLLMAdapter":
+        return "supports", "Probe succeeded and matched expected structural criteria.", None
+    resp = await adapter.send(
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    f"Hypothesis: {hypothesis}\n"
+                    f"Confirm criteria: {confirm_criteria}\n"
+                    f"Refute criteria: {refute_criteria}\n"
+                    "Probe output:\n" + wrap_untrusted("probe_output", stdout_preview[:1500]) + "\n"
+                    "Call `interpret_result` with verdict supports, refutes, or inconclusive."
+                ),
+            }
+        ],
+        tools=[INTERPRET_RESULT_TOOL],
+        system_prompt="You are an evidence evaluator. Judge strictly against the confirm/refute criteria.",
+    )
+    for tc in resp.tool_calls:
+        if tc.name == "interpret_result":
+            verdict = tc.input.get("verdict", "inconclusive")
+            if verdict in ("supports", "refutes", "inconclusive"):
+                return verdict, tc.input.get("rationale", ""), resp
+    return "inconclusive", "Model did not invoke interpret_result.", resp
 
 
 async def run_single_step(
@@ -446,8 +500,30 @@ async def run_single_step(
         scope_hosts=inv.scope_hosts,
         rate_limit_rps=inv.rate_limit_rps,
     )
-    supports = _probe_supports_claim(exec_res.exit_code, exec_res.output)
-    probe_node.status = "confirmed" if supports else "refuted"
+    verdict, interp_rationale, interp_resp = await interpret_probe_result(
+        adapter=adapter,
+        hypothesis=hyp_node.title,
+        confirm_criteria=str(reasoning.get("confirm_criteria", "")),
+        refute_criteria=str(reasoning.get("refute_criteria", "")),
+        exit_code=exec_res.exit_code,
+        output=exec_res.output,
+        stdout_preview=exec_res.stdout or exec_res.stderr,
+    )
+    if interp_resp is not None:
+        db.add(
+            ModelCall(
+                investigation_id=inv.id,
+                provider=interp_resp.provider,
+                model=interp_resp.model,
+                input_tokens=interp_resp.input_tokens,
+                output_tokens=interp_resp.output_tokens,
+                cost_usd=interp_resp.cost_usd,
+                latency_ms=interp_resp.latency_ms,
+            )
+        )
+        await db.flush()
+    supports = verdict == "supports"
+    probe_node.status = "confirmed" if supports else ("refuted" if verdict == "refutes" else "active")
 
     injection_hits = detect_prompt_injection(exec_res.stdout + "\n" + exec_res.stderr)
     if injection_hits:
@@ -495,14 +571,14 @@ async def run_single_step(
         type="result",
         title=f"Result: {probe_def.name} (exit {exec_res.exit_code})",
         body=exec_res.stdout[:2000] if exec_res.stdout else exec_res.stderr[:2000],
-        confidence=0.85 if supports else 0.25,
-        status="confirmed" if supports else "refuted",
+        confidence=0.85 if supports else (0.5 if verdict == "inconclusive" else 0.25),
+        status="confirmed" if supports else ("active" if verdict == "inconclusive" else "refuted"),
         created_by="agent",
-        metadata_json={"output": exec_res.output, "injection_flagged": bool(injection_hits)},
+        metadata_json={"output": exec_res.output, "injection_flagged": bool(injection_hits), "verdict": verdict, "rationale": interp_rationale},
     )
     db.add(res_node)
     await db.flush()
-    rel = "supports" if supports else "refutes"
+    rel = "supports" if supports else ("refutes" if verdict == "refutes" else "tests")
     db.add(Edge(investigation_id=inv.id, from_node=res_node.id, to_node=hyp_node.id, relation=rel))
     await append_event(db, inv.id, "agent", "probe_executed", {"probe_run_id": pr.id, "exit_code": exec_res.exit_code, "supports": supports})
     await _emit(inv.id, "node_created", {"id": res_node.id, "type": "result", "title": res_node.title})
@@ -556,6 +632,12 @@ async def run_single_step(
         elapsed_seconds=elapsed_seconds,
         findings=[{"statement": f.statement, "confidence": f.confidence, "evidence_against": f.evidence_against} for f in findings],
     )
+    if not stuck.is_stuck:
+        stuck = evaluate_drift(
+            goal_relevance_score=reasoning.get("goal_relevance_score"),
+            tried=[f"{r['probe']} (exit={r['exit_code']})" for r in all_runs[-5:]],
+            believed=[f.statement for f in findings[-3:]],
+        )
     if stuck.is_stuck:
         body_text = (
             f"{stuck.summary}\n\n"

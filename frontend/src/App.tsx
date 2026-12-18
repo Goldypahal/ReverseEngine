@@ -47,6 +47,8 @@ export default function App() {
   const [viewMode, setViewMode] = useState<"graph" | "timeline">("graph");
   const [typeFilter, setTypeFilter] = useState<string>("all");
   const [commentText, setCommentText] = useState("");
+  const [steeringMode, setSteeringMode] = useState<"none" | "prune" | "fork">("none");
+  const [steeringInput, setSteeringInput] = useState("");
   const [cpAnswer, setCpAnswer] = useState("");
   const [whyInfo, setWhyInfo] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
@@ -515,8 +517,8 @@ export default function App() {
                 <button
                   className="btn"
                   onClick={() => {
-                    const reason = prompt("Reason to prune branch:") || "Pruned by investigator";
-                    api.prune(selectedNode.id, reason).then(refreshGraph);
+                    setSteeringMode((m) => (m === "prune" ? "none" : "prune"));
+                    setSteeringInput("");
                   }}
                 >
                   <Scissors size={13} /> Prune
@@ -524,8 +526,8 @@ export default function App() {
                 <button
                   className="btn"
                   onClick={() => {
-                    const hint = prompt("Hint for forked branch:") || "";
-                    api.fork(selectedNode.id, hint).then(refreshGraph);
+                    setSteeringMode((m) => (m === "fork" ? "none" : "fork"));
+                    setSteeringInput("");
                   }}
                 >
                   <GitBranch size={13} /> Fork
@@ -543,6 +545,32 @@ export default function App() {
                   Why?
                 </button>
               </div>
+
+              {steeringMode !== "none" && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    style={{ flex: 1 }}
+                    placeholder={steeringMode === "prune" ? "Reason to prune subtree..." : "Hint for forked branch..."}
+                    value={steeringInput}
+                    onChange={(e) => setSteeringInput(e.target.value)}
+                  />
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      if (steeringMode === "prune") {
+                        await api.prune(selectedNode.id, steeringInput || "Pruned by investigator");
+                      } else {
+                        await api.fork(selectedNode.id, steeringInput);
+                      }
+                      setSteeringMode("none");
+                      setSteeringInput("");
+                      refreshGraph();
+                    }}
+                  >
+                    Confirm
+                  </button>
+                </div>
+              )}
 
               {whyInfo && <div className="code-block">{whyInfo}</div>}
 

@@ -125,3 +125,25 @@ def evaluate_stuck_triggers(
             )
 
     return StuckCheckResult(is_stuck=False)
+
+
+def evaluate_drift(
+    goal_relevance_score: float | None,
+    tried: list[str] | None = None,
+    believed: list[str] | None = None,
+    threshold: float = 0.4,
+) -> StuckCheckResult:
+    """Evaluate FR-52: raise a drift warning when active branch relevance to goal falls below threshold."""
+    if goal_relevance_score is not None and goal_relevance_score < threshold:
+        return StuckCheckResult(
+            is_stuck=True,
+            trigger="goal_drift",
+            summary=f"Active branch relevance to goal fell to {goal_relevance_score:.2f} (threshold {threshold:.2f}).",
+            what_was_tried=tried or [],
+            what_is_believed=believed or [],
+            questions=[
+                "Is this line of inquiry still aligned with your goal?",
+                "Should I prune this branch or fork with a new hint?",
+            ],
+        )
+    return StuckCheckResult(is_stuck=False)

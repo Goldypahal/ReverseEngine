@@ -42,6 +42,8 @@ async def append_event(
             .order_by(Event.seq.desc())
             .limit(1)
         )
+        if db.bind and db.bind.dialect.name != "sqlite":
+            stmt = stmt.with_for_update()
         res = await db.execute(stmt)
         last_event = res.scalar_one_or_none()
         prev_hash = last_event.hash if last_event else GENESIS_HASH
