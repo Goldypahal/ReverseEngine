@@ -25,9 +25,11 @@ async def setup_db():
 async def test_target_url_oidc_and_prometheus_metrics():
     orig_issuer = settings.oidc_issuer_url
     orig_cid = settings.oidc_client_id
+    orig_env = settings.app_env
     try:
         settings.oidc_issuer_url = "https://idp.example.test"
         settings.oidc_client_id = "reversescope-cli"
+        settings.app_env = "dev"
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -70,3 +72,4 @@ async def test_target_url_oidc_and_prometheus_metrics():
     finally:
         settings.oidc_issuer_url = orig_issuer
         settings.oidc_client_id = orig_cid
+        settings.app_env = orig_env

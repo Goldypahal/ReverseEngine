@@ -11,7 +11,7 @@ os.environ["ARTIFACT_DIR"] = "./data/test_phase1_artifacts"
 os.environ["KITS_DIR"] = str((Path(__file__).resolve().parents[2] / "kits").resolve())
 
 from app.api.auth import hash_password  # noqa: E402
-from app.config import settings  # noqa: E402
+from app.config import DEFAULT_JWT_SECRET, settings  # noqa: E402
 from app.db.models import Branch, Event, Investigation, Node, ProbeRun, User  # noqa: E402
 from app.db.session import Base, async_session_factory, engine  # noqa: E402
 from app.main import app, validate_startup_security  # noqa: E402
@@ -181,12 +181,15 @@ async def test_wall_clock_budget_hard_stop():
 
 def test_refuse_default_jwt_in_prod():
     orig_env = settings.app_env
+    orig_secret = settings.jwt_secret
     try:
         settings.app_env = "prod"
+        settings.jwt_secret = DEFAULT_JWT_SECRET
         with pytest.raises(RuntimeError, match="JWT_SECRET"):
             validate_startup_security()
     finally:
         settings.app_env = orig_env
+        settings.jwt_secret = orig_secret
 
 
 @pytest.mark.asyncio
