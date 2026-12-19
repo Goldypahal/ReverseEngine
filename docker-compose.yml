@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: reversescope_dev_password
       POSTGRES_DB: reversescope
     ports:
-      - "5432:5432"
+      - "5439:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -25,6 +25,7 @@ services:
     cpus: 1.0
     environment:
       KITS_DIR: /app/kits
+      RUNNER_MODE: ${RUNNER_MODE:-docker}
     volumes:
       - ./kits:/app/kits:ro
       - artifacts:/data/artifacts:ro
@@ -33,10 +34,12 @@ services:
     build:
       context: ./backend
     environment:
+      APP_ENV: ${APP_ENV:-prod}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:5173","https://localhost"]}
       DATABASE_URL: postgresql+asyncpg://reversescope:reversescope_dev_password@postgres:5432/reversescope
       ARTIFACT_DIR: /data/artifacts
       KITS_DIR: /app/kits
-      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_PROVIDER: ${LLM_PROVIDER:-nvidia}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       CLAUDE_MODEL: ${CLAUDE_MODEL:-claude-sonnet-5-5}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
@@ -67,6 +70,18 @@ services:
     depends_on:
       - backend
 
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    depends_on:
+      - backend
+      - frontend
+
 volumes:
   pgdata:
   artifacts:
+  caddy_data:

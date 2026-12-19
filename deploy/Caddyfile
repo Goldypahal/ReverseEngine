@@ -1,0 +1,18 @@
+{
+  local_certs
+}
+
+localhost, :443 {
+  tls internal {
+    protocols tls1.2 tls1.3
+  }
+
+  handle /api/* {
+    uri strip_prefix /api
+    reverse_proxy backend:8000
+  }
+
+  handle {
+    reverse_proxy frontend:5173
+  }
+}
