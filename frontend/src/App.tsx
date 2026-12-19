@@ -81,6 +81,23 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
+  // Handle Auth0 / OIDC callback (?code=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    if (code && !token) {
+      const redirectUri = `${window.location.origin}/callback`;
+      api
+        .oidcCallback(code, redirectUri)
+        .then((res) => {
+          setAuthToken(res.token);
+          setToken(res.token);
+          window.history.replaceState({}, "", "/");
+        })
+        .catch((err) => setAuthError((err as Error).message));
+    }
+  }, [token]);
+
   const refreshList = useCallback(async () => {
     if (!token) return;
     try {
@@ -289,6 +306,20 @@ export default function App() {
               {authMode === "login" ? "Sign In" : "Register"}
             </button>
           </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={async () => {
+              try {
+                const { authorization_url } = await api.oidcLogin(`${window.location.origin}/callback`);
+                window.location.href = authorization_url;
+              } catch (err) {
+                setAuthError((err as Error).message);
+              }
+            }}
+          >
+            Sign in with Auth0 / SSO
+          </button>
         </form>
       </div>
     );

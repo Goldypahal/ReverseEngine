@@ -99,12 +99,46 @@ async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
     }
 
 
+async def _oidc_endpoints() -> dict[str, str]:
+    base = settings.oidc_issuer_url.rstrip("/")
+    defaults = {
+        "authorization_endpoint": f"{base}/authorize",
+        "token_endpoint": f"{base}/oauth/token",
+        "jwks_uri": f"{base}/.well-known/jwks.json",
+    }
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(f"{base}/.well-known/openid-configuration")
+            if r.status_code == 200:
+                data = r.json()
+                return {
+                    "authorization_endpoint": data.get("authorization_endpoint", defaults["authorization_endpoint"]),
+                    "token_endpoint": data.get("token_endpoint", defaults["token_endpoint"]),
+                    "jwks_uri": data.get("jwks_uri", defaults["jwks_uri"]),
+                }
+    except Exception:
+        pass
+    return defaults
+
+
 @router.get("/auth/oidc/login")
-async def oidc_login():
+async def oidc_login(redirect_uri: str = Query(default="http://localhost:5173/callback")):
     if not settings.oidc_issuer_url or not settings.oidc_client_id:
         raise HTTPException(status_code=501, detail="OIDC is not configured (set OIDC_ISSUER_URL and OIDC_CLIENT_ID)")
-    auth_url = f"{settings.oidc_issuer_url.rstrip('/')}/authorize?client_id={settings.oidc_client_id}&response_type=code&scope=openid%20profile%20email"
-    return {"authorization_url": auth_url}
+    from urllib.parse import urlencode
+
+    eps = await _oidc_endpoints()
+    qs = urlencode(
+        {
+            "client_id": settings.oidc_client_id,
+            "response_type": "code",
+            "scope": "openid profile email",
+            "redirect_uri": redirect_uri,
+        }
+    )
+    return {"authorization_url": f"{eps['authorization_endpoint']}?{qs}"}
 
 
 @router.post("/auth/oidc/callback")
@@ -116,13 +150,14 @@ async def oidc_callback(req: OidcCallbackRequest, db: AsyncSession = Depends(get
     email = req.email
     name = req.name
     id_token = req.id_token
+    eps = await _oidc_endpoints()
 
     if req.code:
         import httpx
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             tok_resp = await client.post(
-                f"{settings.oidc_issuer_url.rstrip('/')}/token",
+                eps["token_endpoint"],
                 data={
                     "grant_type": "authorization_code",
                     "code": req.code,
@@ -137,7 +172,7 @@ async def oidc_callback(req: OidcCallbackRequest, db: AsyncSession = Depends(get
     if id_token:
         import jwt as pyjwt
 
-        jwks_client = pyjwt.PyJWKClient(f"{settings.oidc_issuer_url.rstrip('/')}/.well-known/jwks.json")
+        jwks_client = pyjwt.PyJWKClient(eps["jwks_uri"])
         signing_key = jwks_client.get_signing_key_from_jwt(id_token)
         claims = pyjwt.decode(id_token, signing_key.key, algorithms=["RS256"], audience=settings.oidc_client_id)
         sub = claims.get("sub")

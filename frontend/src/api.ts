@@ -43,6 +43,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, name, password }),
     }),
+  oidcLogin: (redirectUri: string) =>
+    req<{ authorization_url: string }>(`/auth/oidc/login?redirect_uri=${encodeURIComponent(redirectUri)}`),
+  oidcCallback: (code: string, redirectUri: string) =>
+    req<{ token: string; email: string; role: string }>("/auth/oidc/callback", {
+      method: "POST",
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    }),
   listInvestigations: () => req<{ investigations: InvestigationSummary[] }>("/investigations"),
   createInvestigation: (payload: Record<string, unknown>) =>
     req<{ id: string }>("/investigations", { method: "POST", body: JSON.stringify(payload) }),
